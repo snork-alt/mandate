@@ -79,6 +79,10 @@ interface Derived {
  */
 export class FeedbackService {
   private cache?: { head: string | null; map: Map<string, Derived> };
+  /** Changes of one commit (immutable per sha), so a new HEAD does not re-read and re-parse every request's history. */
+  private changesBySha = new Map<string, FeedbackChange[]>();
+  /** The closing commit of a closed item, once found (it never changes). */
+  private closingById = new Map<string, { commit: string; date: string; line: string }>();
   private authors?: { head: string | null; map: Map<string, string | null> };
   /** Verification records (for `mandate://verifications/<id>` targets; wired by createStorage). */
   verifications?: () => Promise<VerificationRecord[]>;
@@ -182,6 +186,14 @@ export class FeedbackService {
 
   /** The commit that first stored the item as closed (from the `Feedback-Item:` history). */
   private async closing(id: string): Promise<{ commit: string; date: string; line: string } | null> {
+    const known = this.closingById.get(id);
+    if (known) return known;
+    const found = await this.findClosing(id);
+    if (found) this.closingById.set(id, found);
+    return found;
+  }
+
+  private async findClosing(id: string): Promise<{ commit: string; date: string; line: string } | null> {
     const entries = (await this.history.mentioning(id)).filter((h) => h.trailers['Feedback-Item'] === id).reverse(); // oldest first
     for (const h of entries) {
       const text = await this.git.readFileAt(h.commit, FEEDBACK_FILE).catch(() => null);
@@ -219,7 +231,13 @@ export class FeedbackService {
           continue;
         }
         const subject = c.message.split('\n')[0] ?? '';
-        d.changes.push(...(await this.commitChanges(c.id, subject, c.date)));
+        let changes = this.changesBySha.get(c.id);
+        if (!changes) {
+          changes = await this.commitChanges(c.id, subject, c.date);
+          if (this.changesBySha.size > 20_000) this.changesBySha.delete(this.changesBySha.keys().next().value!);
+          this.changesBySha.set(c.id, changes);
+        }
+        d.changes.push(...changes.map((x) => ({ ...x, sections: [...x.sections] })));
       }
       if (ignored) d.warnings.push(`${ignored} commit(s) reference this item after it was closed and are ignored.`);
       if (item.resolution === 'applied' && !d.changes.length) {
