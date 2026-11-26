@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { parseLinkTarget } from '@mandate/doc';
 import {
   buildRef,
@@ -59,6 +60,7 @@ import path from 'node:path';
 import type { GitStore } from '../git/GitStore.js';
 import { codeChanges, type CodeRepoResolver } from './code-repos.js';
 import { specCodec, workOrderCodec } from './codecs.js';
+import { Lru } from './lru.js';
 import { ConflictError, NotFoundError, type CommitMeta, type WriteContext } from './GitBackedRepository.js';
 import { effectiveHeartbeat, MemoryHeartbeats, type HeartbeatStore } from './heartbeats.js';
 import type { HistoryService } from './history.js';
@@ -286,7 +288,7 @@ export class WorkOrderService {
         chain.push(c);
       }
       const mine = (m: string) => isDeliveryCommit(m, doc);
-      const at = async (c: string) => (await this.specAt(doc.spec, c))?.sections.find((x) => x.id === sectionId);
+      const at = async (c: string) => (await this.specAtShared(doc.spec, c))?.sections.find((x) => x.id === sectionId);
       let prev = await at(doc.specCommit);
       let changed = false;
       for (const c of chain.slice(-60).reverse()) {
@@ -304,17 +306,40 @@ export class WorkOrderService {
     }
   }
 
-  /** The spec as stored at `commit` (null when it did not exist / does not parse there; undefined when the commit is unreadable). */
+  /** Decoded specs by resolved commit + path (immutable), and by content hash so unchanged-file commits share one decode. */
+  private readonly specByCommit = new Lru<string, StoredSpec | null>(500);
+  private readonly specByContent = new Lru<string, StoredSpec | null>(500);
+
+  /** The spec as stored at `commit` (null when it did not exist / does not parse there; undefined when the commit is unreadable). A private copy. */
   async specAt(specId: string, commit: string): Promise<StoredSpec | null | undefined> {
+    const r = await this.specAtShared(specId, commit);
+    return r ? structuredClone(r) : r;
+  }
+
+  /** Like `specAt` but the (memoized) object is shared between calls: read-only, never mutate. For loops over history. */
+  async specAtShared(specId: string, commit: string): Promise<Readonly<StoredSpec> | null | undefined> {
     const full = await this.git.resolveCommit(commit).catch(() => null);
     if (!full) return undefined;
-    const raw = await this.git.readFileAt(full, this.specs.pathOf(specId)).catch(() => null);
-    if (raw === null) return null;
-    try {
-      return specCodec.decode(raw, specId);
-    } catch {
-      return null;
+    const file = this.specs.pathOf(specId);
+    const ck = `${full}\0${file}`;
+    if (this.specByCommit.has(ck)) return this.specByCommit.get(ck);
+    const raw = await this.git.readFileAt(full, file).catch(() => null);
+    let out: StoredSpec | null;
+    if (raw === null) out = null;
+    else {
+      const k = `${specId}\0${createHash('sha1').update(raw).digest('base64')}`;
+      if (this.specByContent.has(k)) out = this.specByContent.get(k) ?? null;
+      else {
+        try {
+          out = specCodec.decode(raw, specId);
+        } catch {
+          out = null;
+        }
+        this.specByContent.set(k, out);
+      }
     }
+    this.specByCommit.set(ck, out);
+    return out;
   }
 
   /* ---------------------------------------------------------------- write rules (storage hook) */
@@ -1255,7 +1280,7 @@ export class WorkOrderService {
       chain.push(c);
     }
     // newest first: the oldest commit of the chain whose section differs from its predecessor is the change.
-    const at = async (id: string) => (await this.specAt(specId, id))?.sections.find((x) => x.id === sectionId);
+    const at = async (id: string) => (await this.specAtShared(specId, id))?.sections.find((x) => x.id === sectionId);
     let prev = await at(since);
     for (const c of chain.slice(-30).reverse()) {
       const cur = await at(c.id);
@@ -1269,10 +1294,10 @@ export class WorkOrderService {
   async implementation(specId: string): Promise<SectionImplementation> {
     const spec = await this.specs.get(specId);
     const out: SectionImplementation = {};
-    const cache = new Map<string, StoredSpec | null | undefined>();
+    const cache = new Map<string, Readonly<StoredSpec> | null | undefined>();
     for (const s of spec.sections) {
       if (!s.implementedCommit) continue;
-      if (!cache.has(s.implementedCommit)) cache.set(s.implementedCommit, await this.specAt(specId, s.implementedCommit));
+      if (!cache.has(s.implementedCommit)) cache.set(s.implementedCommit, await this.specAtShared(specId, s.implementedCommit));
       const then = cache.get(s.implementedCommit);
       if (then === undefined) {
         out[s.id] = { implementedCommit: s.implementedCommit, outdated: false, pinLost: true };

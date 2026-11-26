@@ -1,5 +1,7 @@
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { Lru } from './lru.js';
 import { GitBackedRepository, InvalidFileError, type BaseEntity, type RepositoryDeps } from './GitBackedRepository.js';
 
 /** Converts between an entity and its file contents. `decode` throws on invalid files. */
@@ -8,8 +10,13 @@ export interface FileCodec<T> {
   encode(entity: T): string;
 }
 
+const DECODED_CACHE_SIZE = 2000;
+
 /** One file per entity at `<dir>/<id>.md`; the codec decides the file format. */
 export class MarkdownDirRepository<T extends BaseEntity> extends GitBackedRepository<T> {
+  /** Decoded files by path + content hash: unchanged files are not re-parsed. Callers get a clone (they may mutate). */
+  private readonly decoded = new Lru<string, T>(DECODED_CACHE_SIZE);
+
   constructor(
     readonly dir: string,
     private readonly codec: FileCodec<T>,
@@ -64,8 +71,13 @@ export class MarkdownDirRepository<T extends BaseEntity> extends GitBackedReposi
   protected async read(id: string): Promise<T | null> {
     const raw = await this.raw(id);
     if (raw === null) return null;
+    const key = `${id}\0${createHash('sha1').update(raw).digest('base64')}`;
+    const hit = this.decoded.get(key);
+    if (hit !== undefined) return structuredClone(hit);
     try {
-      return this.codec.decode(raw, id);
+      const entity = this.codec.decode(raw, id);
+      this.decoded.set(key, entity);
+      return structuredClone(entity);
     } catch (err) {
       const e = err as Error & { issues?: unknown };
       throw new InvalidFileError(`${this.pathOf(id)} is invalid: ${e.message}`, e.issues);

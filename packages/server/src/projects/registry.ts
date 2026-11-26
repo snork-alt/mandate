@@ -2,6 +2,7 @@
  * Projects: each has its own git repo (data dir), SQLite index (FTS, embeddings cache, graph), activity feed, Ask
  * conversations, idempotency store and integrity state. Runtimes are opened lazily on first use and cached.
  */
+import { SqliteEventStore } from '../events/persist.js';
 import type { ProjectSettings } from './settings.js';
 import { mandateHome, type AppConfig, type GitBackendConfig, type ProjectConfig, type RemoteConfig } from '../config.js';
 import { catchUpAssigned } from '../flow/assign.js';
@@ -312,7 +313,15 @@ export function projectOpener(app: Pick<AppConfig, 'embedding'> & { publicUrl?: 
     } catch (e) {
       o.log?.error(`project '${p.id}': search index disabled: ${(e as Error).message}`);
     }
-    const activity = new ActivityBus(git, { ...(o.log ? { log: o.log } : {}), ...(o.activityPollMs !== undefined ? { pollMs: o.activityPollMs } : {}) });
+    let eventStore: SqliteEventStore | undefined;
+    if (p.index.path && p.index.path !== ':memory:') {
+      try {
+        eventStore = new SqliteEventStore(`${p.index.path}.activity.sqlite`);
+      } catch (e) {
+        o.log?.error(`project '${p.id}': activity event cache disabled: ${(e as Error).message}`);
+      }
+    }
+    const activity = new ActivityBus(git, { ...(eventStore ? { store: eventStore } : {}), ...(o.log ? { log: o.log } : {}), ...(o.activityPollMs !== undefined ? { pollMs: o.activityPollMs } : {}) });
     // Background push after commits (debounced) + periodic sweep; never force; only inside this project's own repo.
     const autoPush = new AutoPusher({
       git,
@@ -408,6 +417,7 @@ export function projectOpener(app: Pick<AppConfig, 'embedding'> & { publicUrl?: 
         autoPush.stop();
         storage.integrity.stop();
         activity.stop();
+        eventStore?.close();
         index?.close();
         heartbeats.close?.();
       },

@@ -15,6 +15,7 @@ import {
 import type { GitStore } from '../git/GitStore.js';
 import { ReadError } from '../storage/read.js';
 import { deriveCommitEvents } from './derive.js';
+import type { EventStore } from './persist.js';
 
 export interface ActivityFilter {
   types?: string[];
@@ -41,6 +42,8 @@ export interface ActivityBusOptions {
   /** Commits scanned by `list()` (newest first). */
   historyLimit?: number;
   log?: { warn(msg: string): void };
+  /** Persistent per-sha cache of derived events (survives restarts). */
+  store?: EventStore;
 }
 
 export class ActivityBus {
@@ -144,13 +147,35 @@ export class ActivityBus {
   private async derive(sha: string): Promise<ActivityEvent[]> {
     const hit = this.cache.get(sha);
     if (hit) return hit;
-    const events = await deriveCommitEvents(this.git, sha).catch((e: Error) => {
-      this.opts.log?.warn(`activity: ${sha.slice(0, 7)}: ${e.message}`);
-      return [] as ActivityEvent[];
-    });
+    let events = this.readStored(sha);
+    if (!events) {
+      let failed = false;
+      events = await deriveCommitEvents(this.git, sha).catch((e: Error) => {
+        failed = true;
+        this.opts.log?.warn(`activity: ${sha.slice(0, 7)}: ${e.message}`);
+        return [] as ActivityEvent[];
+      });
+      if (!failed) this.writeStored(sha, events);
+    }
     if (this.cache.size > 5000) this.cache.delete(this.cache.keys().next().value!);
     this.cache.set(sha, events);
     return events;
+  }
+
+  private readStored(sha: string): ActivityEvent[] | undefined {
+    try {
+      return this.opts.store?.get(sha);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private writeStored(sha: string, events: ActivityEvent[]): void {
+    try {
+      this.opts.store?.set(sha, events);
+    } catch (e) {
+      this.opts.log?.warn(`activity: cannot persist events: ${(e as Error).message}`);
+    }
   }
 
   private async pulledEvent(head: string, commits: string[]): Promise<ActivityEvent> {

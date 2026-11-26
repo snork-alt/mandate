@@ -75,6 +75,8 @@ export interface IndexServiceOptions {
    */
   similarDebounceMs?: number;
   similarMaxDelayMs?: number;
+  /** Minimum time (ms, default 60000) between the end of one `similar_to` recompute and the start of the next. */
+  similarMinIntervalMs?: number;
   /**
    * Postgres index (database.driver = postgres): the project's index scope. The SQLite build is published there after
    * every sync / embedding batch (db/pg-index/mirror.ts) and graph_query runs on it.
@@ -125,7 +127,9 @@ export class IndexService {
   private scheduled: number | null = null;
   private closed = false;
   /** Coalesced `similar_to` recompute: a pending debounce timer, the run in flight, and whether another run is owed. */
-  private similar: { timer?: NodeJS.Timeout; firstAt: number | null; running: Promise<void> | null; dirty: boolean } = { firstAt: null, running: null, dirty: false };
+  private similar: { timer?: NodeJS.Timeout; firstAt: number | null; running: Promise<void> | null; dirty: boolean; lastEnd: number } = { firstAt: null, running: null, dirty: false, lastEnd: 0 };
+  /** What the last completed similar_to run saw: the model / vec table and a signature of each section's vectors (incremental runs). */
+  private similarSeen: { modelId: string; vecTable: string | null; sigs: Map<string, string> } | null = null;
   private runner?: CypherExec & { close(): Promise<void> };
   /** Postgres mirror of this index (null: SQLite only). */
   readonly mirror: IndexMirror | null;
@@ -299,7 +303,9 @@ export class IndexService {
     const quiet = this.opts.similarDebounceMs ?? 3000;
     const max = this.opts.similarMaxDelayMs ?? 30_000;
     clearTimeout(sim.timer);
-    sim.timer = setTimeout(() => void this.startSimilar(), Math.max(0, Math.min(quiet, sim.firstAt + max - now)));
+    const minGap = this.opts.similarMinIntervalMs ?? 60_000;
+    const wait = Math.max(Math.max(0, Math.min(quiet, sim.firstAt + max - now)), sim.lastEnd ? sim.lastEnd + minGap - now : 0);
+    sim.timer = setTimeout(() => void this.startSimilar(), wait);
     sim.timer.unref?.();
   }
 
@@ -315,6 +321,7 @@ export class IndexService {
       .catch((e) => this.opts.log?.warn(`similar_to: recompute failed: ${(e as Error).message}`))
       .finally(() => {
         sim.running = null;
+        sim.lastEnd = Date.now();
         if (sim.dirty && !this.closed) this.scheduleSimilar();
       });
     return sim.running;
@@ -507,17 +514,49 @@ export class IndexService {
 
   /**
    * `similar_to` edges: each section's top 5 semantic neighbours above the threshold (recomputed when vectors change).
-   * Runs in slices of ~`sliceMs` with a macrotask yield between them so requests keep being served; a model switch or
-   * close mid-run abandons it (a new run is owed). The edge diff is written in one transaction at the end.
+   * Incremental: only sections whose vectors changed since the last completed run, plus sections holding an open edge
+   * to one of them, are recomputed (the first run, and a model / vec-table switch, recompute everything). An open edge
+   * is only judged (kept / closed) when both its ends were recomputed. Runs in slices of ~`sliceMs` with a macrotask
+   * yield between them so requests keep being served; a model switch or close mid-run abandons it (a new run is owed).
+   * The edge diff is written in one transaction at the end.
    */
   async recomputeSimilar(sliceMs = 15): Promise<void> {
     if (!this.provider || this.closed) return;
     const threshold = this.opts.similarThreshold ?? 0.8;
     const vecTable = this.ctx.vecTable;
+    const modelId = this.provider.modelId;
     const sections = (this.db.prepare('SELECT uri FROM sections').all() as { uri: string }[]).map((r) => r.uri);
+    // Vector signature per section: its chunk content hashes that have an embedding for the current model.
+    const sigParts = new Map<string, string[]>();
+    for (const r of this.db
+      .prepare('SELECT c.uri AS uri, c.content_hash AS h FROM chunks c JOIN embedding_cache e ON e.content_hash = c.content_hash AND e.model_id = ? WHERE c.uri LIKE ? ORDER BY c.uri, c.chunk_index')
+      .all(modelId, '%/sections/%') as { uri: string; h: string }[]) {
+      const a = sigParts.get(r.uri);
+      if (a) a.push(r.h);
+      else sigParts.set(r.uri, [r.h]);
+    }
+    const sigs = new Map([...sigParts].map(([k, v]) => [k, v.join(',')]));
+    const seen = this.similarSeen;
+    const full = !seen || seen.modelId !== modelId || seen.vecTable !== vecTable;
+    let todo: string[] = sections;
+    let scope: Set<string> | null = null; // null: every section (full run)
+    if (!full) {
+      const changed = new Set<string>();
+      for (const [u, sg] of sigs) if (seen.sigs.get(u) !== sg) changed.add(u);
+      for (const u of seen.sigs.keys()) if (!sigs.has(u)) changed.add(u);
+      const sc = new Set(changed);
+      if (changed.size) {
+        for (const e of this.db.prepare("SELECT from_uri, to_uri FROM edges WHERE source = 'similar' AND valid_to IS NULL").all() as { from_uri: string; to_uri: string }[]) {
+          if (changed.has(e.from_uri)) sc.add(e.to_uri);
+          if (changed.has(e.to_uri)) sc.add(e.from_uri);
+        }
+      }
+      scope = sc;
+      todo = sections.filter((u) => sc.has(u));
+    }
     const want = new Map<string, { from: string; to: string; score: number }>();
     let t0 = performance.now();
-    for (const uri of sections) {
+    for (const uri of todo) {
       if (performance.now() - t0 > sliceMs) {
         await new Promise<void>((r) => setImmediate(r));
         if (this.closed || !this.provider) return;
@@ -539,6 +578,11 @@ export class IndexService {
       const open = db.prepare("SELECT id, from_uri, to_uri FROM edges WHERE source = 'similar' AND valid_to IS NULL").all() as { id: number; from_uri: string; to_uri: string }[];
       for (const e of open) {
         const k = `${e.from_uri}|${e.to_uri}`;
+        // Incremental: an edge with an end outside the recomputed set is not ours to judge (and must not be re-inserted).
+        if (scope && !(scope.has(e.from_uri) && scope.has(e.to_uri))) {
+          want.delete(k);
+          continue;
+        }
         const w = want.get(k);
         if (w) {
           db.prepare('UPDATE edges SET score = ? WHERE id = ?').run(w.score, e.id);
@@ -548,6 +592,7 @@ export class IndexService {
       const ins = db.prepare("INSERT INTO edges (from_uri, to_uri, kind, props, score, source, valid_from) VALUES (?, ?, 'similar_to', ?, ?, 'similar', ?)");
       for (const w of want.values()) ins.run(w.from, w.to, json({ model: this.provider!.modelId }), w.score, seq);
     })();
+    this.similarSeen = { modelId, vecTable, sigs };
     this.mirror?.schedule();
   }
 

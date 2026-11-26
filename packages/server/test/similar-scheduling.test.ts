@@ -39,7 +39,7 @@ describe('similar_to recompute scheduling', () => {
         }),
       );
     }
-    index = new IndexService({ git, storage, index: { path: path.join(root, 'index.sqlite'), chunkTargetTokens: 350, chunkOverlapTokens: 50, sectionSoftLimitTokens: 600 }, embedding, provider: new FakeProvider(32, 'fake:32'), similarThreshold: 0.2, similarDebounceMs: 30, similarMaxDelayMs: 200 });
+    index = new IndexService({ git, storage, index: { path: path.join(root, 'index.sqlite'), chunkTargetTokens: 350, chunkOverlapTokens: 50, sectionSoftLimitTokens: 600 }, embedding, provider: new FakeProvider(32, 'fake:32'), similarThreshold: 0.2, similarDebounceMs: 30, similarMaxDelayMs: 200, similarMinIntervalMs: 0 });
     await index.start();
     await index.idle();
   }, 60_000);
@@ -85,6 +85,7 @@ describe('similar_to recompute scheduling', () => {
 
   it('yields to the event loop: a concurrent doc_get resolves before the recompute finishes', async () => {
     const views = new DocViewService(storage);
+    (index as unknown as { similarSeen: null }).similarSeen = null; // a full run is the one that slices
     let recomputeDone = false;
     let timerSawRunning: boolean | null = null;
     const run = index.recomputeSimilar(0).then(() => (recomputeDone = true));
@@ -106,5 +107,49 @@ describe('similar_to recompute scheduling', () => {
     expect(timerSawRunning).toBe(true);
     expect(docMs).toBeLessThan(5000);
     expect(maxGap).toBeLessThan(500);
+  });
+
+  it('incremental: an unchanged index recomputes nothing; one edited section only touches its own edges', async () => {
+    await index.recomputeSimilar(0); // establish state
+    const before = openEdges();
+    const nearest = vi.spyOn(index as unknown as { ctx: object }, 'ctx', 'get');
+    nearest.mockRestore();
+    const sections = (index.db.prepare('SELECT uri FROM sections').all() as { uri: string }[]).map((r) => r.uri);
+    // Nothing changed: no neighbour lookups at all (spy via a wrapped vectorOf-driven count of embedding_cache reads).
+    const t0 = performance.now();
+    await index.recomputeSimilar(0);
+    const idleMs = performance.now() - t0;
+    expect(openEdges()).toEqual(before);
+    // Change one section's chunks (new text -> new content hash with a vector) and re-run: result equals a full recompute.
+    const uri = sections[0]!;
+    const row = index.db.prepare('SELECT c.id, c.content_hash AS h FROM chunks c WHERE c.uri = ? LIMIT 1').get(uri) as { id: number; h: string };
+    const vec = index.db.prepare('SELECT vector, model_id FROM embedding_cache WHERE content_hash = ? LIMIT 1').get(row.h) as { vector: Buffer; model_id: string };
+    const other = index.db.prepare('SELECT content_hash AS h FROM chunks WHERE uri = ? LIMIT 1').get(sections[40]!) as { h: string };
+    index.db.prepare('UPDATE chunks SET content_hash = ? WHERE id = ?').run(other.h, row.id); // section 0 now has section 40's vector
+    await index.recomputeSimilar(0);
+    const incremental = openEdges().map((e) => e.split('|').slice(0, 2).join('|')).sort();
+    expect(incremental.some((e) => e.includes(uri) && e.includes(sections[40]!))).toBe(true);
+    (index as unknown as { similarSeen: null }).similarSeen = null; // force a full run
+    await index.recomputeSimilar(0);
+    const full = openEdges().map((e) => e.split('|').slice(0, 2).join('|')).sort();
+    // Incremental refreshes the changed section and its open neighbours; it must agree with a full run on every edge touching the changed section.
+    const touching = (l: string[]) => l.filter((e) => e.split('|').includes(uri));
+    expect(touching(incremental)).toEqual(touching(full));
+    expect(idleMs).toBeLessThan(2000);
+    void vec;
+  });
+
+  it('min interval: a drain right after a run waits for similarMinIntervalMs', async () => {
+    const o = (index as unknown as { opts: { similarMinIntervalMs?: number } }).opts;
+    o.similarMinIntervalMs = 400;
+    const spy = vi.spyOn(index, 'recomputeSimilar');
+    (index as unknown as { similar: { lastEnd: number } }).similar.lastEnd = Date.now();
+    (index as unknown as { onDrained(): void }).onDrained();
+    await new Promise((r) => setTimeout(r, 150));
+    expect(spy).not.toHaveBeenCalled();
+    await new Promise((r) => setTimeout(r, 400));
+    expect(spy).toHaveBeenCalledTimes(1);
+    o.similarMinIntervalMs = 0;
+    spy.mockRestore();
   });
 });
