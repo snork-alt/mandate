@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { GitCommitInfo, GitFileStatus, GitStatus } from '@mandate/shared';
@@ -109,6 +109,13 @@ export class CliGitStore implements GitStore {
    * first-parent chain reaches the cached one only walks the new commits; anything else (reset, force pull) walks it all.
    */
   private readonly historyCache = new Map<string, { head: string; snap: Map<string, string>; map: Map<string, FileCommit[]> }>();
+  /** Full walks in flight per directory set (concurrent callers share one). */
+  private readonly historyWalks = new Map<string, Promise<Map<string, FileCommit[]>>>();
+  /** HEAD as last resolved, valid while the ref files it was read from are unchanged (`headSignature`). */
+  private headCache?: { sig: string; head: string | null };
+  /** `log(limit)` of the cached HEAD. */
+  private logCache?: { head: string; byLimit: Map<number, Promise<GitCommitInfo[]>> };
+  private ceilingDir?: string;
   private warnedPassphrase = false;
 
   constructor(opts: CliGitStoreOptions) {
@@ -132,7 +139,7 @@ export class CliGitStore implements GitStore {
       LC_ALL: 'C',
       GIT_PAGER: 'cat',
       // Never discover a repository above `dir` (e.g. when the data dir is not a repo yet).
-      GIT_CEILING_DIRECTORIES: ceiling(this.dir),
+      GIT_CEILING_DIRECTORIES: (this.ceilingDir ??= ceiling(this.dir)),
       GIT_LITERAL_PATHSPECS: '1',
       GIT_NO_REPLACE_OBJECTS: '1',
     });
@@ -244,7 +251,7 @@ export class CliGitStore implements GitStore {
     const obj = await this.readObject(oid);
     if (!obj || obj.type !== 'commit') throw new Error(`object not found - no match for id (${oid})`);
     const c = parseCommit(oid, obj.content);
-    if (this.commits.size > 20_000) this.commits.clear();
+    if (this.commits.size > 100_000) this.commits.clear();
     this.commits.set(oid, c);
     return c;
   }
@@ -364,10 +371,46 @@ export class CliGitStore implements GitStore {
 
   /* ------------------------------------------------------------------ reads */
 
+  /**
+   * What HEAD resolves from, as file stamps: `.git/HEAD`, the branch's loose ref and `packed-refs` (git replaces these
+   * files on every ref update, so any commit, pull, reset or checkout, ours or an outside one, changes the stamp).
+   * Null when the layout is not the plain one (a worktree / submodule `.git` file, reftable): HEAD is then never cached.
+   */
+  private headSignature(): string | null {
+    try {
+      const gitDir = path.join(this.dir, '.git');
+      const stamp = (f: string): string => {
+        try {
+          const st = statSync(f, { bigint: true });
+          return `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+        } catch {
+          return '-';
+        }
+      };
+      const headFile = path.join(gitDir, 'HEAD');
+      const h = stamp(headFile);
+      if (h === '-' || existsSync(path.join(gitDir, 'reftable'))) return null;
+      if (this.headRef?.stamp !== h) {
+        const m = /^ref: (refs\/[^\s]+)\s*$/.exec(readFileSync(headFile, 'utf8'));
+        this.headRef = { stamp: h, ref: m && !m[1]!.split('/').includes('..') ? m[1]! : null };
+      }
+      const ref = this.headRef.ref;
+      return `${h}|${ref ? stamp(path.join(gitDir, ref)) : 'detached'}|${stamp(path.join(gitDir, 'packed-refs'))}`;
+    } catch {
+      return null;
+    }
+  }
+  private headRef?: { stamp: string; ref: string | null };
+
   async head(): Promise<string | null> {
     this.ensureOpen();
+    const sig = this.headSignature();
+    if (sig !== null && this.headCache?.sig === sig) return this.headCache.head;
     const { code, stdout } = await this.git(['rev-parse', '--quiet', '--verify', 'HEAD^{commit}'], { read: true, okCodes: [1, 128] });
-    return code === 0 ? stdout.toString().trim() : null;
+    const head = code === 0 ? stdout.toString().trim() : null;
+    // Cached only when the refs did not move while git ran.
+    if (sig !== null && this.headSignature() === sig) this.headCache = { sig, head };
+    return head;
   }
 
   private async currentBranch(): Promise<string | null> {
@@ -394,16 +437,35 @@ export class CliGitStore implements GitStore {
   }
 
   async log(limit = 50): Promise<GitCommitInfo[]> {
-    if (!(await this.head()) || limit <= 0) return [];
-    const ids = await this.revList([`--max-count=${Math.floor(limit)}`, 'HEAD']);
-    const commits = await Promise.all(ids.map((id) => this.commitObject(id)));
-    return commits.map((c) => ({ id: c.id, message: c.message.trim(), author: `${c.authorName} <${c.authorEmail}>`, date: c.date }));
+    const head = await this.head();
+    if (!head || limit <= 0) return [];
+    const n = Math.floor(limit);
+    const older = this.logCache?.head !== head ? this.logCache : undefined;
+    if (this.logCache?.head !== head) this.logCache = { head, byLimit: new Map() };
+    const cache = this.logCache.byLimit;
+    let p = cache.get(n);
+    if (!p) {
+      p = (async () => {
+        const info = (c: CommitObject): GitCommitInfo => ({ id: c.id, message: c.message.trim(), author: `${c.authorName} <${c.authorEmail}>`, date: c.date });
+        // One new commit on top of the HEAD whose log is cached: that log with the commit in front (no git process).
+        const top = await this.commitObject(head);
+        const before = older && top.parents.length === 1 && older.head === top.parents[0] ? await older.byLimit.get(n)?.catch(() => undefined) : undefined;
+        if (before) return [info(top), ...before].slice(0, n);
+        const ids = await this.revList([`--max-count=${n}`, head]);
+        return (await Promise.all(ids.map((id) => this.commitObject(id)))).map(info);
+      })();
+      cache.set(n, p);
+      p.catch(() => cache.delete(n));
+    }
+    // Callers get their own copies (the cached list is never handed out).
+    return (await p).map((c) => ({ ...c }));
   }
 
   async resolveCommit(ref: string): Promise<string | null> {
     this.ensureOpen();
     // Same accepted syntax as EsGitStore; a leading '-' is never a valid ref or hash (and would be an option).
     if (!/^[\w./~^-]+$/.test(ref) || ref.startsWith('-')) return null;
+    if (ref === 'HEAD') return this.head();
     // Full object ids (the common case: replaying history) are checked in-process, no `rev-parse`.
     if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(ref) && ref.length === this.hashBytes * 2) {
       if (this.commits.has(ref)) return ref;
@@ -438,9 +500,12 @@ export class CliGitStore implements GitStore {
   }
 
   async firstParentChain(stopAt?: string | null): Promise<{ commits: string[]; reachedStop: boolean }> {
-    if (!(await this.head())) return { commits: [], reachedStop: !stopAt };
+    const head = await this.head();
+    if (!head) return { commits: [], reachedStop: !stopAt };
+    // One new commit on top of `stopAt` (the usual case after a write): no git process.
+    if (stopAt && (await this.commitObject(head)).parents[0] === stopAt) return { commits: [head], reachedStop: true };
     let reached = false;
-    const commits = await this.revList(['--first-parent', 'HEAD'], (oid) => (reached = oid === stopAt));
+    const commits = await this.revList(['--first-parent', head], (oid) => (reached = oid === stopAt));
     return { commits, reachedStop: reached || !stopAt };
   }
 
@@ -487,18 +552,41 @@ export class CliGitStore implements GitStore {
     const key = dirs.join(',');
     const cached = this.historyCache.get(key);
     if (cached?.head === head) return cached.map;
-    // Newest first along the first-parent chain, stopping at the cached HEAD when it is on that chain.
-    const oids = await this.revList(['--first-parent', head, ...(cached ? [`^${cached.head}`] : [])]);
+    // Concurrent callers of the same directories at the same HEAD share one walk (full or incremental).
+    const flight = `${head}\0${key}`;
+    let p = this.historyWalks.get(flight);
+    if (!p) {
+      p = cached ? this.extendHistory(head, dirs, key, cached) : this.fullHistory(head, dirs, key);
+      this.historyWalks.set(flight, p);
+      const done = () => {
+        if (this.historyWalks.get(flight) === p) this.historyWalks.delete(flight);
+      };
+      p.then(done, done);
+    }
+    return p;
+  }
+
+  /** The cached history of an older HEAD plus the commits since (first-parent); a full walk when HEAD left that chain. */
+  private async extendHistory(head: string, dirs: string[], key: string, cached: { head: string; snap: Map<string, string>; map: Map<string, FileCommit[]> }): Promise<Map<string, FileCommit[]>> {
+    // Newest first along the first-parent chain, stopping at the cached HEAD when it is on that chain (one new commit
+    // on top of it, the usual case, needs no git process).
+    const top = await this.commitObject(head);
+    const oids = top.parents[0] === cached.head ? [head] : await this.revList(['--first-parent', head, `^${cached.head}`]);
     const commits = await Promise.all(oids.map((oid) => this.commitObject(oid)));
-    const incremental = !!cached && commits.length > 0 && commits.at(-1)!.parents[0] === cached.head;
-    if (cached && !incremental) {
-      this.historyCache.delete(key);
-      return this.fileHistory(dirs); // HEAD moved off the cached chain: full walk
+    const incremental = commits.length > 0 && commits.at(-1)!.parents[0] === cached.head;
+    if (!incremental) {
+      // HEAD moved off the cached chain (reset, force pull): full walk.
+      if (this.historyCache.get(key) === cached) this.historyCache.delete(key);
+      return this.fullHistory(head, dirs, key);
     }
     const snaps = await Promise.all(commits.map((c) => this.snapshot(c.tree, dirs)));
     // Per-path entries of the walked commits, newest first.
     const added = new Map<string, FileCommit[]>();
-    const attribute = (info: FileCommit, now: Map<string, string>, parent: Map<string, string>) => {
+    for (const [i, c] of commits.entries()) {
+      // The parent snapshot is the next (older) walked commit, else the cached HEAD's.
+      const now = snaps[i]!;
+      const parent = i + 1 < snaps.length ? snaps[i + 1]! : cached.snap;
+      const info = this.toFileCommit(c);
       for (const p of new Set([...now.keys(), ...parent.keys()])) {
         if (now.get(p) !== parent.get(p)) {
           const list = added.get(p) ?? [];
@@ -506,19 +594,81 @@ export class CliGitStore implements GitStore {
           added.set(p, list);
         }
       }
-    };
-    for (const [i, c] of commits.entries()) {
-      // The parent snapshot is the next (older) walked commit, else the cached HEAD's, else empty (root commit).
-      const parentSnap = i + 1 < snaps.length ? snaps[i + 1]! : incremental ? cached!.snap : new Map<string, string>();
-      attribute(this.toFileCommit(c), snaps[i]!, parentSnap);
     }
-    let map: Map<string, FileCommit[]>;
-    if (incremental) {
-      map = new Map(cached!.map);
-      for (const [p, list] of added) map.set(p, [...list, ...(cached!.map.get(p) ?? [])]);
-    } else map = added;
+    const map = new Map(cached.map);
+    for (const [p, list] of added) map.set(p, [...list, ...(cached.map.get(p) ?? [])]);
+    this.storeHistory(key, { head, snap: snaps[0]!, map });
+    return map;
+  }
+
+  private storeHistory(key: string, entry: { head: string; snap: Map<string, string>; map: Map<string, FileCommit[]> }): void {
+    this.historyCache.delete(key);
     if (this.historyCache.size > 16) this.historyCache.delete(this.historyCache.keys().next().value!);
-    this.historyCache.set(key, { head, snap: snaps[0] ?? cached?.snap ?? new Map(), map });
+    this.historyCache.set(key, entry);
+  }
+
+  /**
+   * The whole first-parent history of `dirs` at `head`: taken from a cached set that covers these directories at the
+   * same HEAD, else one `git log --raw` over the directories (git diffs each commit against its first parent; no tree
+   * is parsed here).
+   */
+  private async fullHistory(head: string, dirs: string[], key: string): Promise<Map<string, FileCommit[]>> {
+    const snap = await this.snapshot((await this.commitObject(head)).tree, dirs);
+    let map: Map<string, FileCommit[]> | undefined;
+    for (const [k, c] of this.historyCache) {
+      const have = k.split(',');
+      if (c.head !== head || !dirs.every((d) => have.includes(d))) continue;
+      map = new Map();
+      for (const [file, list] of c.map) if (dirs.some((d) => file.startsWith(`${d}/`))) map.set(file, list);
+      break;
+    }
+    map ??= await this.walkHistory(head, dirs);
+    this.storeHistory(key, { head, snap, map });
+    return map;
+  }
+
+  /** Commits (newest first, first-parent) that changed each entry directly inside `dirs`, from `git log --raw`. */
+  private async walkHistory(head: string, dirs: string[]): Promise<Map<string, FileCommit[]>> {
+    const changed: { oid: string; paths: Set<string> }[] = [];
+    const entry = /:\d+ \d+ ([0-9a-f]+) ([0-9a-f]+) [A-Z]\d*\0([^\0]+)\0/g;
+    await this.git(['log', '--first-parent', '-m', '--root', '--raw', '-r', '--no-renames', '--no-abbrev', '-z', '--format=%x01%H', head, '--', ...dirs], {
+      read: true,
+      separator: '\x01',
+      maxBuffer: 256 * MB,
+      onRecord: (rec) => {
+        const oid = /^[0-9a-f]{40,64}/.exec(rec)?.[0];
+        if (!oid) return;
+        // Same order as a tree walk would give: per directory (in `dirs` order) the entries that exist after the
+        // commit, in tree order, then the deleted ones.
+        const now: string[][] = dirs.map(() => []);
+        const gone: string[] = [];
+        for (const m of rec.matchAll(entry)) {
+          const file = m[3]!;
+          const d = dirs.findIndex((x) => file.startsWith(`${x}/`));
+          if (d < 0) continue;
+          const dir = dirs[d]!;
+          const rest = file.slice(dir.length + 1);
+          const slash = rest.indexOf('/');
+          // A file directly inside the directory changed when its blob did (not on a mode-only change); anything
+          // deeper changes the subdirectory's own entry.
+          if (slash < 0 && m[1] === m[2]) continue;
+          if (slash < 0 && /^0+$/.test(m[2]!)) gone.push(file);
+          else now[d]!.push(slash < 0 ? file : `${dir}/${rest.slice(0, slash)}`);
+        }
+        const paths = new Set<string>([...now.flat(), ...gone]);
+        if (paths.size) changed.push({ oid, paths });
+      },
+    });
+    const map = new Map<string, FileCommit[]>();
+    const infos = await Promise.all(changed.map((c) => this.commitObject(c.oid)));
+    for (const [i, c] of changed.entries()) {
+      const info = this.toFileCommit(infos[i]!);
+      for (const p of c.paths) {
+        const list = map.get(p);
+        if (list) list.push(info);
+        else map.set(p, [info]);
+      }
+    }
     return map;
   }
 
