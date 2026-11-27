@@ -104,7 +104,11 @@ export class CliGitStore implements GitStore {
   private catFile?: CatFile;
   private readonly trees = new Map<string, TreeEntry[]>();
   private readonly commits = new Map<string, CommitObject>();
-  private historyCache?: { key: string; map: Map<string, FileCommit[]> };
+  /**
+   * fileHistory per directory set: the walked HEAD, its snapshot, and per-path versions (newest first). A new HEAD whose
+   * first-parent chain reaches the cached one only walks the new commits; anything else (reset, force pull) walks it all.
+   */
+  private readonly historyCache = new Map<string, { head: string; snap: Map<string, string>; map: Map<string, FileCommit[]> }>();
   private warnedPassphrase = false;
 
   constructor(opts: CliGitStoreOptions) {
@@ -479,32 +483,42 @@ export class CliGitStore implements GitStore {
 
   async fileHistory(dirs: string[]): Promise<Map<string, FileCommit[]>> {
     const head = await this.head();
-    const key = `${head}|${dirs.join(',')}`;
-    if (this.historyCache?.key === key) return this.historyCache.map;
-    const map = new Map<string, FileCommit[]>();
-    if (head) {
-      const attribute = (info: FileCommit, now: Map<string, string>, parent: Map<string, string>) => {
-        for (const p of new Set([...now.keys(), ...parent.keys()])) {
-          if (now.get(p) !== parent.get(p)) {
-            const list = map.get(p) ?? [];
-            list.push(info);
-            map.set(p, list);
-          }
-        }
-      };
-      let prev: { info: FileCommit; snap: Map<string, string> } | null = null;
-      // Issue all object reads at once: they are pipelined through the cat-file process.
-      const commits = await Promise.all((await this.revList(['--first-parent', head])).map((oid) => this.commitObject(oid)));
-      const snaps = await Promise.all(commits.map((c) => this.snapshot(c.tree, dirs)));
-      for (const [i, c] of commits.entries()) {
-        const snap = snaps[i]!;
-        // Walk is child -> first parent, so the previous commit is this one's child.
-        if (prev) attribute(prev.info, prev.snap, snap);
-        prev = { info: this.toFileCommit(c), snap };
-      }
-      if (prev) attribute(prev.info, prev.snap, new Map());
+    if (!head) return new Map();
+    const key = dirs.join(',');
+    const cached = this.historyCache.get(key);
+    if (cached?.head === head) return cached.map;
+    // Newest first along the first-parent chain, stopping at the cached HEAD when it is on that chain.
+    const oids = await this.revList(['--first-parent', head, ...(cached ? [`^${cached.head}`] : [])]);
+    const commits = await Promise.all(oids.map((oid) => this.commitObject(oid)));
+    const incremental = !!cached && commits.length > 0 && commits.at(-1)!.parents[0] === cached.head;
+    if (cached && !incremental) {
+      this.historyCache.delete(key);
+      return this.fileHistory(dirs); // HEAD moved off the cached chain: full walk
     }
-    this.historyCache = { key, map };
+    const snaps = await Promise.all(commits.map((c) => this.snapshot(c.tree, dirs)));
+    // Per-path entries of the walked commits, newest first.
+    const added = new Map<string, FileCommit[]>();
+    const attribute = (info: FileCommit, now: Map<string, string>, parent: Map<string, string>) => {
+      for (const p of new Set([...now.keys(), ...parent.keys()])) {
+        if (now.get(p) !== parent.get(p)) {
+          const list = added.get(p) ?? [];
+          list.push(info);
+          added.set(p, list);
+        }
+      }
+    };
+    for (const [i, c] of commits.entries()) {
+      // The parent snapshot is the next (older) walked commit, else the cached HEAD's, else empty (root commit).
+      const parentSnap = i + 1 < snaps.length ? snaps[i + 1]! : incremental ? cached!.snap : new Map<string, string>();
+      attribute(this.toFileCommit(c), snaps[i]!, parentSnap);
+    }
+    let map: Map<string, FileCommit[]>;
+    if (incremental) {
+      map = new Map(cached!.map);
+      for (const [p, list] of added) map.set(p, [...list, ...(cached!.map.get(p) ?? [])]);
+    } else map = added;
+    if (this.historyCache.size > 16) this.historyCache.delete(this.historyCache.keys().next().value!);
+    this.historyCache.set(key, { head, snap: snaps[0] ?? cached?.snap ?? new Map(), map });
     return map;
   }
 
@@ -532,7 +546,6 @@ export class CliGitStore implements GitStore {
       env,
       input: message,
     });
-    this.historyCache = undefined;
     return (await this.head())!;
   }
 
@@ -576,8 +589,7 @@ export class CliGitStore implements GitStore {
       if (code !== 0) return false; // remote branch does not exist yet
       const theirs = stdout.toString().trim();
       const ours = await this.head();
-      this.historyCache = undefined;
-
+  
       if (!ours) {
         // Unborn local branch: point it at the remote commit and check out.
         await this.git(['update-ref', `refs/heads/${branch}`, theirs]);
