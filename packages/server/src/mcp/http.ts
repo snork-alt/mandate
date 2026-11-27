@@ -284,19 +284,33 @@ export async function projectSummary(rt: ProjectRuntime | null, info: NonNullabl
   if (!rt) return { ...info, counts: null, lastActivity: null, error: 'unavailable' };
   const safe = async <T>(f: () => Promise<T>, d: T) => f().catch(() => d);
   const s = rt.storage;
-  const [specs, standards, components, wos, feedback, act, openActions] = await Promise.all([
-    safe(() => s.specs.list().then((x) => x.length), 0),
-    safe(() => s.standards.list().then((x) => x.length), 0),
-    safe(() => s.components.list().then((x) => x.length), 0),
-    safe(() => s.workOrders.list(), [] as { status: string }[]),
-    safe(() => s.feedback.list().then((x) => x.length), 0),
-    safe(() => rt.activity.list({ limit: 1, includeHeartbeats: false }), null),
-    // Items waiting for a human decision (the Actions page's "Decisions" card).
-    safe(() => listDecisions(s, { limit: 1 }).then((d) => d.total), 0),
-  ]);
-  const workOrders = wos.length;
-  const activeWorkOrders = wos.filter((w) => w.status === 'in_progress').length;
-  const last = (act as { events?: ActivityEvent[] } | null)?.events?.[0];
+  // One summary per generation of the project's stored state (storage/state.ts), shared by concurrent callers: the
+  // home page of every open tab asks for it, and right after a start they all arrive while the projects are opening.
+  const summarize = async () => {
+      const [specs, standards, components, wos, feedback, act, openActions] = await Promise.all([
+        safe(() => s.specs.list().then((x) => x.length), 0),
+        safe(() => s.standards.list().then((x) => x.length), 0),
+        safe(() => s.components.list().then((x) => x.length), 0),
+        safe(() => s.workOrders.list(), [] as { status: string }[]),
+        safe(() => s.feedback.list().then((x) => x.length), 0),
+        safe(() => rt.activity.list({ limit: 1, includeHeartbeats: false }), null),
+        // Items waiting for a human decision (the Actions page's "Decisions" card).
+        safe(() => listDecisions(s, { limit: 1 }).then((d) => d.total), 0),
+      ]);
+      const last = (act as { events?: ActivityEvent[] } | null)?.events?.[0];
+      // Only values of its own: the memo freezes what it keeps.
+      return {
+        specs,
+        standards,
+        components,
+        workOrders: wos.length,
+        feedback,
+        activeWorkOrders: wos.filter((w) => w.status === 'in_progress').length,
+        openActions,
+        lastActivity: last ? { at: last.at, summary: last.summary, ...(last.agent ? { agent: last.agent } : {}) } : null,
+      };
+  };
+  const { specs, standards, components, workOrders, feedback, activeWorkOrders, openActions, lastActivity } = s.state ? await s.state.memo('project-summary', summarize, 15_000) : await summarize();
   return {
     ...info,
     counts: { specs, standards, components, workOrders, feedback, activeWorkOrders },
@@ -309,7 +323,7 @@ export async function projectSummary(rt: ProjectRuntime | null, info: NonNullabl
         return [];
       }
     })(),
-    lastActivity: last ? { at: last.at, summary: last.summary, ...(last.agent ? { agent: last.agent } : {}) } : null,
+    lastActivity,
   };
 }
 
