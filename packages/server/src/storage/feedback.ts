@@ -304,9 +304,9 @@ export class FeedbackService {
   }
 
   /** Author of an item: `createdBy`, else the agent / author of the commit that created it (legacy items). */
-  async authorOf(id: string): Promise<string | null> {
-    const items = await this.repo.list();
-    const item = items.find((f) => f.id === id);
+  async authorOf(id: string, known?: StoredFeedback): Promise<string | null> {
+    // `known`: the stored item when the caller already listed the file (one read for all items instead of one each).
+    const item = known ?? (await this.repo.list()).find((f) => f.id === id);
     if (item?.createdBy) return item.createdBy;
     const head = await this.git.resolveCommit('HEAD');
     if (this.authors?.head !== head) this.authors = { head, map: new Map() };
@@ -321,8 +321,8 @@ export class FeedbackService {
    * Who accepted an item: the principal (the user, else agent, else commit author) of the first commit in which
    * the item is `accepted` (or closed as applied without having been accepted). Derived from history; cached once known.
    */
-  async acceptorOf(id: string): Promise<string | null> {
-    const stored = (await this.repo.get(id).catch(() => null))?.acceptedBy;
+  async acceptorOf(id: string, known?: StoredFeedback): Promise<string | null> {
+    const stored = (known ?? (await this.repo.get(id).catch(() => null)))?.acceptedBy;
     if (stored) return stored;
     if (this.acceptors.has(id)) return this.acceptors.get(id)!;
     const commits = (await this.history.mentioning(id)).filter((h) => h.trailers['Feedback-Item'] === id).reverse();
@@ -348,14 +348,14 @@ export class FeedbackService {
   /** Acceptors of the accepted (or applied) items, as principals (waiver approval checks). */
   async acceptors_(): Promise<Map<string, string | null>> {
     const out = new Map<string, string | null>();
-    for (const f of await this.repo.list()) if (f.status === 'accepted' || (f.status === 'closed' && f.resolution === 'applied')) out.set(f.id, await this.acceptorOf(f.id));
+    for (const f of await this.repo.list()) if (f.status === 'accepted' || (f.status === 'closed' && f.resolution === 'applied')) out.set(f.id, await this.acceptorOf(f.id, f));
     return out;
   }
 
   /** Authors of all items as principals (waiver approval checks): the server-set user when known, else the agent / author. */
   async authors_(): Promise<Map<string, string | null>> {
     const out = new Map<string, string | null>();
-    for (const f of await this.repo.list()) out.set(f.id, f.createdByUser ?? (await this.authorOf(f.id)));
+    for (const f of await this.repo.list()) out.set(f.id, f.createdByUser ?? (await this.authorOf(f.id, f)));
     return out;
   }
 

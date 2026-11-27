@@ -98,10 +98,30 @@ export function finder(m: Pick<Model, 'specs' | 'standards' | 'components'>) {
   return { specs, stds, comps, doc, target };
 }
 
-/** Components a spec touches: `affects` links of its sections and the owners of the code its sections reference. */
-export function specComponents(spec: Pick<StoredSpec, 'sections'>, m: Pick<Model, 'components'>, sectionIds?: string[]): { id: string; kind: string; via: ('affects' | 'owns')[]; sections: string[] }[] {
-  const out = new Map<string, { id: string; kind: string; via: ('affects' | 'owns')[]; sections: string[] }>();
+type SpecComponent = { id: string; kind: string; via: ('affects' | 'owns')[]; sections: string[] };
+
+/**
+ * Results per (frozen components array, frozen spec): a shared model snapshot (storage/state.ts) is deep-frozen, so
+ * neither can change. Anything else (a model being edited by a write) is computed every time.
+ */
+const specComponentsMemo = new WeakMap<object, { byId: Map<string, StoredComponent>; ancestors: Map<string, StoredComponent[]>; bySpec: WeakMap<object, SpecComponent[]> }>();
+
+/** Components a spec touches: `affects` links of its sections and the owners of the code its sections reference. The result of a frozen model is shared and frozen. */
+export function specComponents(spec: Pick<StoredSpec, 'sections'>, m: Pick<Model, 'components'>, sectionIds?: string[]): SpecComponent[] {
   const comps = m.components ?? [];
+  const shared = Object.isFrozen(comps) && comps.every((c) => Object.isFrozen(c));
+  let memo = shared ? specComponentsMemo.get(comps) : undefined;
+  if (shared && !memo) {
+    const byId = new Map<string, StoredComponent>();
+    for (const c of comps) if (!byId.has(c.id)) byId.set(c.id, c); // the first of an id, as a scan of the list finds it
+    memo = { byId, ancestors: new Map(), bySpec: new WeakMap() };
+    specComponentsMemo.set(comps, memo);
+  }
+  const whole = memo && !sectionIds && Object.isFrozen(spec) && Object.isFrozen(spec.sections) ? memo.bySpec : undefined;
+  const hit = whole?.get(spec);
+  if (hit) return hit;
+  const ancestors = memo?.ancestors ?? new Map<string, StoredComponent[]>();
+  const out = new Map<string, SpecComponent>();
   const add = (c: StoredComponent, via: 'affects' | 'owns', section: string) => {
     const e = out.get(c.id) ?? { id: c.id, kind: c.kind, via: [], sections: [] };
     if (!e.via.includes(via)) e.via.push(via);
@@ -112,7 +132,7 @@ export function specComponents(spec: Pick<StoredSpec, 'sections'>, m: Pick<Model
     if (s.archived || (sectionIds && !sectionIds.includes(s.id))) continue;
     for (const l of s.links) {
       const t = parseLinkTarget(l.to);
-      const c = l.rel === 'affects' && t?.kind === 'components' ? comps.find((x) => x.id === t.id) : undefined;
+      const c = l.rel === 'affects' && t?.kind === 'components' ? (memo ? memo.byId.get(t.id) : comps.find((x) => x.id === t.id)) : undefined;
       if (c) add(c, 'affects', s.id);
     }
     for (const r of s.refs) {
@@ -120,10 +140,21 @@ export function specComponents(spec: Pick<StoredSpec, 'sections'>, m: Pick<Model
       if (!o) continue;
       add(o.component, 'owns', s.id);
       // Code a child owns rolls up to its containing components.
-      for (const a of componentAncestors(o.component.id, comps)) if (a.status !== 'archived') add(a, 'owns', s.id);
+      let up = ancestors.get(o.component.id);
+      if (!up) ancestors.set(o.component.id, (up = componentAncestors(o.component.id, comps)));
+      for (const a of up) if (a.status !== 'archived') add(a, 'owns', s.id);
     }
   }
-  return [...out.values()];
+  const result = [...out.values()];
+  if (whole) {
+    for (const e of result) {
+      Object.freeze(e.via);
+      Object.freeze(e.sections);
+      Object.freeze(e);
+    }
+    whole.set(spec, Object.freeze(result) as SpecComponent[]);
+  }
+  return result;
 }
 
 /** Is the document archived (specs only have a status)? */

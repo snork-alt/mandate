@@ -105,14 +105,15 @@ export function componentRules(c: StoredComponent, m: Model): ComponentDerived['
  * without being `kind: external`.
  */
 export function componentGaps(m: Model): Map<string, ComponentGap[]> {
-  const referenced = new Set(m.specs.filter((s) => s.status !== 'archived').flatMap((s) => specComponents(s, m).map((c) => c.id)));
+  const idx = modelIndex(m);
+  const referenced = new Set(m.specs.filter((s) => s.status !== 'archived').flatMap((s) => idx.specComponents(s).map((c) => c.id)));
   const out = new Map<string, ComponentGap[]>();
   for (const c of m.components ?? []) {
     if (c.status !== 'active') continue;
     const gaps: ComponentGap[] = [];
     const ref = `mandate://components/${c.id}`;
     if (!referenced.has(c.id)) gaps.push({ rule: 'component_unreferenced', message: `${c.id}: no spec section affects it`, hint: `Add an affects link to ${ref} on the spec sections that change it (or a code ref to a file it owns).` });
-    const unfollowed = c.kind === 'external' ? [] : unfollowedStandards(c, m);
+    const unfollowed = c.kind === 'external' ? [] : unfollowedStandards(c, m, idx);
     if (unfollowed.length) gaps.push({ rule: 'component_no_standards', message: `${c.id}: follows no standard${unfollowed.length ? ` (${unfollowed.join(', ')} apply${unfollowed.length === 1 ? 'es' : ''})` : ''}`, hint: `Add follows links from ${ref} sections (e.g. Responsibility / Interfaces) to the standards that apply: ${unfollowed.map((u) => `mandate://standards/${u}`).join(', ')}.` });
     if (c.kind !== 'external' && !c.owns.some((o) => o.paths.length)) gaps.push({ rule: 'component_no_code', message: `${c.id}: owns no code`, hint: `Declare owns globs (repo + paths) on ${ref}, or set kind: external for a third-party service.` });
     if (gaps.length) out.set(c.id, gaps);
@@ -138,7 +139,8 @@ export async function deriveComponents(
   const f = finder(m);
   const cov = coverage(m);
   const gaps = componentGaps(m);
-  const touching = m.specs.filter((s) => s.status !== 'archived').map((s) => ({ spec: s, comps: specComponents(s, m) }));
+  const idx = modelIndex(m);
+  const touching = m.specs.filter((s) => s.status !== 'archived').map((s) => ({ spec: s, comps: idx.specComponents(s) }));
   const specState = new Map<string, { drifted: boolean; blocked: boolean; failing: number }>();
   for (const { spec } of touching) {
     const v = deps.verification ? await deps.verification.forSpec(spec, undefined, m) : null;
@@ -199,9 +201,9 @@ export function followedStandardIds(c: StoredComponent): Set<string> {
  * (path / lang on its owns globs and known owned files), a rule scope covering owned code, or an (active) spec section
  * that affects it and follows the standard.
  */
-export function applicableStandards(c: StoredComponent, m: Model): Set<string> {
+export function applicableStandards(c: StoredComponent, m: Model, idx: ModelIndex = modelIndex(m)): Set<string> {
   const out = new Set<string>();
-  const owned = knownRefs(m).filter((r) => ownerOf(r.repo, r.path, m.components ?? [])?.component.id === c.id);
+  const owned = idx.ownedBy(c.id);
   const paths = [...c.owns.flatMap((o) => o.paths), ...owned.map((r) => r.path)];
   const spec = { repo: undefined, tags: [] as string[], category: undefined, sections: [{ refs: paths.map((path) => ({ path })) }] } as unknown as Parameters<typeof matchingAppliesTo>[1];
   for (const std of m.standards) {
@@ -211,7 +213,8 @@ export function applicableStandards(c: StoredComponent, m: Model): Set<string> {
   }
   for (const sp of m.specs) {
     if (sp.status === 'archived') continue;
-    const secs = specComponents(sp, m).find((x) => x.id === c.id)?.sections ?? [];
+    const secs = idx.specComponents(sp).find((x) => x.id === c.id)?.sections ?? [];
+    if (!secs.length) continue;
     for (const s of sp.sections) {
       if (s.archived || !secs.includes(s.id)) continue;
       for (const l of s.links) {
@@ -224,10 +227,50 @@ export function applicableStandards(c: StoredComponent, m: Model): Set<string> {
   return out;
 }
 
+/**
+ * What several component derivations need from one model, each computed once: the known code references grouped by
+ * owning component, and the components each spec touches. For a frozen model (the shared snapshot of storage/state.ts,
+ * which cannot change) the index is kept with the model; for any other model it lives for one derivation.
+ */
+export interface ModelIndex {
+  ownedBy(componentId: string): KnownRef[];
+  specComponents(spec: StoredSpec): ReturnType<typeof specComponents>;
+}
+const modelIndexes = new WeakMap<object, ModelIndex>();
+export function modelIndex(m: Model): ModelIndex {
+  const frozen = Object.isFrozen(m) && Object.isFrozen(m.specs) && Object.isFrozen(m.components ?? null);
+  const kept = frozen ? modelIndexes.get(m) : undefined;
+  if (kept) return kept;
+  let owned: Map<string, KnownRef[]> | undefined;
+  const bySpec = new Map<StoredSpec, ReturnType<typeof specComponents>>();
+  const idx: ModelIndex = {
+    ownedBy(id) {
+      if (!owned) {
+        owned = new Map();
+        for (const r of knownRefs(m)) {
+          const o = ownerOf(r.repo, r.path, m.components ?? [])?.component.id;
+          if (o === undefined) continue;
+          const list = owned.get(o);
+          if (list) list.push(r);
+          else owned.set(o, [r]);
+        }
+      }
+      return owned.get(id) ?? [];
+    },
+    specComponents(spec) {
+      let r = bySpec.get(spec);
+      if (!r) bySpec.set(spec, (r = specComponents(spec, m)));
+      return r;
+    },
+  };
+  if (frozen) modelIndexes.set(m, idx);
+  return idx;
+}
+
 /** Applicable standards the component does not follow yet. */
-export const unfollowedStandards = (c: StoredComponent, m: Model): string[] => {
+export const unfollowedStandards = (c: StoredComponent, m: Model, idx: ModelIndex = modelIndex(m)): string[] => {
   const f = followedStandardIds(c);
-  return [...applicableStandards(c, m)].filter((id) => !f.has(id)).sort();
+  return [...applicableStandards(c, m, idx)].filter((id) => !f.has(id)).sort();
 };
 
 /** Distinct standards a component's sections follow (whole standard or one of its sections). */
