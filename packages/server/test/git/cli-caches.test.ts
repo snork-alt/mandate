@@ -164,3 +164,47 @@ describe('CliGitStore: fileHistory from one git log', () => {
   });
 });
 
+describe('CliGitStore: a push does not hold up commits', () => {
+  it('commits complete while a push is on the network; a pull still merges with commits excluded', async () => {
+    const root = await tempDir();
+    const bare = path.join(root, 'remote.git');
+    execFileSync('git', ['init', '--quiet', '--bare', '--initial-branch=main', bare]);
+    const dir = path.join(root, 'repo');
+    const store = new CliGitStore({ dir, author: AUTHOR, remote: { url: bare, branch: 'main' } as never });
+    await store.openOrCreate();
+    put(dir, 'specs/a.md', 'one');
+    const c1 = await store.commit(['specs/a.md'], 'one');
+    // A slow network: the push process starts only when released.
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const real = (store as unknown as { git: (a: string[], o?: unknown) => Promise<unknown> }).git.bind(store);
+    const run = vi.spyOn(store as unknown as { git: (a: string[], o?: unknown) => Promise<unknown> }, 'git').mockImplementation(async (a, o) => {
+      if (a[0] === 'push') await gate;
+      return real(a, o);
+    });
+    let pushed = false;
+    const push = store.push().then(() => (pushed = true));
+    put(dir, 'specs/a.md', 'two');
+    const c2 = await store.commit(['specs/a.md'], 'two');
+    expect(c2).toBeTruthy();
+    expect(pushed).toBe(false);
+    expect(await store.head()).toBe(c2);
+    release();
+    await push;
+    run.mockRestore();
+    const remoteHead = () => git(bare, 'rev-parse', 'refs/heads/main');
+    expect([c1, c2]).toContain(remoteHead());
+    await store.push();
+    expect(remoteHead()).toBe(c2);
+    // Someone else pushes; our pull merges it.
+    const other = path.join(root, 'other');
+    execFileSync('git', ['clone', '--quiet', bare, other]);
+    put(other, 'specs/b.md', 'theirs');
+    git(other, 'add', '.');
+    git(other, 'commit', '-qm', 'theirs');
+    git(other, 'push', '-q', 'origin', 'HEAD:main');
+    expect(await store.pull()).toBe(true);
+    expect(await store.head()).toBe(remoteHead());
+    expect(await store.pull()).toBe(false);
+  });
+});

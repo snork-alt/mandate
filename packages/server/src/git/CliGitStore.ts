@@ -99,6 +99,11 @@ export class CliGitStore implements GitStore {
   private readonly timeoutMs: number;
   private readonly networkTimeoutMs: number;
   private readonly lock = new Lock();
+  /**
+   * Network operations (push, the fetch of a pull) wait for each other here, not in `lock`: a push takes seconds and
+   * only reads the branch, so commits go on while it runs. Only the merge of a pull excludes commits.
+   */
+  private readonly netLock = new Lock();
   private opened = false;
   private hashBytes = 20;
   private catFile?: CatFile;
@@ -729,8 +734,9 @@ export class CliGitStore implements GitStore {
   async pull(): Promise<boolean> {
     if (!this.remote) return false;
     this.ensureOpen();
-    return this.lock.run(async () => {
-      await this.fetch();
+    return this.netLock.run(async () => {
+     await this.fetch();
+     return this.lock.run(async () => {
       const branch = (await this.currentBranch()) ?? this.branch;
       const { code, stdout } = await this.git(['rev-parse', '--quiet', '--verify', `refs/remotes/${REMOTE_NAME}/${branch}`], {
         read: true,
@@ -767,13 +773,14 @@ export class CliGitStore implements GitStore {
       }
       await this.commitIndex(`Merge ${REMOTE_NAME}/${branch}`);
       return true;
+     });
     });
   }
 
   async push(): Promise<void> {
     if (!this.remote) return;
     this.ensureOpen();
-    return this.lock.run(async () => {
+    return this.netLock.run(async () => {
       if (!(await this.head())) return; // nothing to push yet
       const branch = (await this.currentBranch()) ?? this.branch;
       // Explicit non-forcing refspec: the data repo is append-only, rejected pushes are errors.
