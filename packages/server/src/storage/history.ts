@@ -51,10 +51,21 @@ export function attributionOf(e: HistoryEntry): Attribution {
   return { ...(e.user ? { user: e.user } : {}), agent: e.agent ?? e.author, at: e.date, commit: e.commit };
 }
 
+/** Bump when `tags` classifies a change differently: persisted tags of older versions are then ignored. */
+export const HISTORY_TAGS_VERSION = 1;
+
 /** Derives per-file times, last author and history from git (cached per HEAD by the GitStore). */
 export class HistoryService {
   /** Change tags per `commit:file` (immutable, so cached forever). */
   private readonly tagCache = new Map<string, HistoryEntry['changes']>();
+  /**
+   * The same tags across restarts (set by the project opener; a commit's change to a file never changes): a long
+   * history is classified once, not on the first history view after every start.
+   */
+  tagStore?: { get(key: string): unknown[] | undefined; set(key: string, value: unknown[]): void; setMany?(entries: [string, unknown[]][]): void };
+  /** Tags not written to `tagStore` yet (a long history is written in one batch). */
+  private unsaved: [string, unknown[]][] = [];
+  private saving?: NodeJS.Timeout;
 
   constructor(
     private readonly git: GitStore,
@@ -69,6 +80,11 @@ export class HistoryService {
     if (this.tagCache.has(key)) return this.tagCache.get(key);
     const format = this.formats[file.split('/')[0]!];
     let tags: HistoryEntry['changes'];
+    const stored = format ? this.stored(key) : undefined;
+    if (stored) {
+      this.tagCache.set(key, stored);
+      return stored;
+    }
     if (format) {
       try {
         const before = older ? await this.git.readFileAt(older, file) : null;
@@ -77,6 +93,7 @@ export class HistoryService {
         const out = new Set<'text' | 'status' | 'metadata'>();
         if (!before || !after) {
           this.tagCache.set(key, ['text']);
+          this.store(key, ['text']);
           return ['text'];
         }
         for (const s of d.sections) {
@@ -85,12 +102,45 @@ export class HistoryService {
         }
         for (const c of d.frontmatter) out.add(c.key === 'status' ? 'status' : c.key === 'title' || c.key === 'summary' || c.key === 'tldr' ? 'text' : 'metadata');
         tags = [...out];
+        this.store(key, tags);
       } catch {
-        tags = undefined;
+        tags = undefined; // unreadable or unparsable: not persisted (a read error may be transient)
       }
     }
     this.tagCache.set(key, tags);
     return tags;
+  }
+
+  private stored(key: string): HistoryEntry['changes'] {
+    try {
+      const v = this.tagStore?.get(key);
+      const ok = Array.isArray(v) && v.every((t) => t === 'text' || t === 'status' || t === 'metadata');
+      return ok ? (v as NonNullable<HistoryEntry['changes']>) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private store(key: string, tags: NonNullable<HistoryEntry['changes']>): void {
+    if (!this.tagStore) return;
+    this.unsaved.push([key, tags]);
+    this.saving ??= setTimeout(() => this.flushTags(), 20);
+    this.saving.unref?.();
+  }
+
+  /** Write the tags computed since the last flush (also called by tests; never throws: it is a cache). */
+  flushTags(): void {
+    clearTimeout(this.saving);
+    this.saving = undefined;
+    const batch = this.unsaved;
+    this.unsaved = [];
+    if (!batch.length || !this.tagStore) return;
+    try {
+      if (this.tagStore.setMany) this.tagStore.setMany(batch);
+      else for (const [k, v] of batch) this.tagStore.set(k, v);
+    } catch {
+      // closed or unwritable: the tags are computed again next time
+    }
   }
 
   private async commits(file: string): Promise<FileCommit[]> {

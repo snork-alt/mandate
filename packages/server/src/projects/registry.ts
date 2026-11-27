@@ -2,6 +2,7 @@
  * Projects: each has its own git repo (data dir), SQLite index (FTS, embeddings cache, graph), activity feed, Ask
  * conversations, idempotency store and integrity state. Runtimes are opened lazily on first use and cached.
  */
+import { HISTORY_TAGS_VERSION } from '../storage/history.js';
 import { SqliteEventStore } from '../events/persist.js';
 /** Bump when FeedbackService.commitChanges output changes. */
 const FEEDBACK_CHANGES_VERSION = 1;
@@ -332,6 +333,16 @@ export function projectOpener(app: Pick<AppConfig, 'embedding'> & { publicUrl?: 
         o.log?.error(`project '${p.id}': request change cache disabled: ${(e as Error).message}`);
       }
     }
+    let tagStore: SqliteEventStore | undefined;
+    if (p.index.path && p.index.path !== ':memory:') {
+      try {
+        // Change tags of history entries per commit and file (immutable): a restart does not re-parse a file's whole history.
+        tagStore = new SqliteEventStore(`${p.index.path}.history-tags.sqlite`, 200_000, HISTORY_TAGS_VERSION);
+        storage.history.tagStore = tagStore as unknown as NonNullable<typeof storage.history.tagStore>;
+      } catch (e) {
+        o.log?.error(`project '${p.id}': history tag cache disabled: ${(e as Error).message}`);
+      }
+    }
     const activity = new ActivityBus(git, { ...(eventStore ? { store: eventStore } : {}), ...(o.log ? { log: o.log } : {}), ...(o.activityPollMs !== undefined ? { pollMs: o.activityPollMs } : {}) });
     // Background push after commits (debounced) + periodic sweep; never force; only inside this project's own repo.
     const autoPush = new AutoPusher({
@@ -431,6 +442,8 @@ export function projectOpener(app: Pick<AppConfig, 'embedding'> & { publicUrl?: 
         storage.integrity.stop();
         activity.stop();
         eventStore?.close();
+        storage.history.flushTags();
+        tagStore?.close();
         index?.close();
         heartbeats.close?.();
       },

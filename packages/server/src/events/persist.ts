@@ -46,6 +46,13 @@ export class SqliteEventStore implements EventStore {
     this.ins.run(sha, this.version, JSON.stringify(events));
   }
 
+  /** Several entries in one transaction (one disk sync instead of one per entry). */
+  setMany(entries: [sha: string, events: unknown[]][]): void {
+    this.db.transaction(() => {
+      for (const [sha, events] of entries) this.ins.run(sha, this.version, JSON.stringify(events));
+    })();
+  }
+
   close(): void {
     this.db.close();
   }
