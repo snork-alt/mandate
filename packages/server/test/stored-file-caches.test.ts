@@ -59,8 +59,10 @@ describe('stored files by stamp', () => {
     const two = await storage.specs.get(a.id);
     expect(two.title).toBe('Alpha');
     expect(two.sections[0]!.body).toBe('x');
-    const listed = (await storage.specs.list())[0]!;
-    listed.sections.length = 0;
+    // Listed entities are shared per generation and frozen (storage/index.ts); the array is the caller's own.
+    const listed = await storage.specs.list();
+    expect(() => (listed[0]!.sections.length = 0)).toThrow(TypeError);
+    listed.length = 0;
     expect((await storage.specs.list())[0]!.sections.length).toBe(1);
   });
 
@@ -81,8 +83,8 @@ describe('stored files by stamp', () => {
     const fb = await storage.feedbackService.create({ targets: [`mandate://specs/${s.id}/sections/s1`], kind: 'question', body: 'First request' } as never, { agent: 'tester' });
     const file = path.join(g.dir, 'feedback.jsonl');
     expect((await storage.feedback.list()).map((f) => f.id)).toEqual([fb.id]);
-    const got = await storage.feedback.list();
-    (got[0] as { body: string }).body = 'mutated';
+    const got = await storage.feedback.get(fb.id);
+    (got as { body: string }).body = 'mutated';
     expect((await storage.feedback.list())[0]!.body).toBe('First request');
     // A hand edit, also of an old file whose size and modification time do not change.
     age(file);

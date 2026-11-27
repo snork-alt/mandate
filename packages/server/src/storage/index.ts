@@ -258,6 +258,12 @@ export function createStorage(git: GitStore, opts: StorageOptions = {}): Storage
   linkService = new LinkService(specs, standards, git);
   workOrderService = new WorkOrderService(workOrderDocs, specs, git, history, heartbeats);
   const wos = workOrderService;
+  // Listings are asked for many times per view and each one copied every entity: one listing per generation, its
+  // entities shared and frozen (the array is the caller's own). A write in progress (holding the lock) still gets
+  // private, current copies; get() / update() always work on private copies.
+  const shared = <T>(key: string, list: () => Promise<T[]>) => async (): Promise<T[]> => [...(await state.memo(`list:${key}`, list))];
+  for (const [key, repo] of Object.entries({ specs, standards, components, audits, workOrderDocs, feedback, verifications }) as [string, { list(): Promise<unknown[]> }][]) repo.list = shared(key, repo.list.bind(repo));
+  wos.list = shared('workOrders', wos.list.bind(wos));
   wos.upstreamOwn = (kind, id, sid, since, wo) => linkService!.changedOnlyBy(kind, id, sid, since, wo);
   const workOrders = { list: () => wos.list(), get: (id: string) => wos.get(id) };
   const commentService = new CommentService(git, lock, beforeCommit, hook(null));

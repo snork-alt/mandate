@@ -307,7 +307,7 @@ export class WorkOrderService {
   }
 
   /** Decoded specs by resolved commit + path (immutable), and by content hash so unchanged-file commits share one decode. */
-  private readonly specByCommit = new Lru<string, StoredSpec | null>(500);
+  private readonly specByCommit = new Lru<string, StoredSpec | null>(5000);
   private readonly specByContent = new Lru<string, StoredSpec | null>(500);
 
   /** The spec as stored at `commit` (null when it did not exist / does not parse there; undefined when the commit is unreadable). A private copy. */
@@ -1292,6 +1292,22 @@ export class WorkOrderService {
 
   /** Per-section implementation state of a spec: outdated when the section changed since its implementedCommit. */
   async implementation(specId: string): Promise<SectionImplementation> {
+    // The result depends only on the spec file: its current text and its history. Kept per spec while both are
+    // unchanged, so a write to another document does not walk this spec's versions again.
+    const file = this.specs.pathOf(specId);
+    const raw = await this.specs.raw(specId);
+    const last = raw === null ? undefined : ((await this.git.fileHistory(['specs']).catch(() => undefined))?.get(file)?.[0]?.id ?? '');
+    const key = last === undefined ? undefined : `${last}\0${createHash('sha1').update(raw!).digest('base64')}`;
+    const kept = key !== undefined ? this.implementations.get(specId) : undefined;
+    if (kept && kept.key === key) return structuredClone(kept.value);
+    const value = await this.computeImplementation(specId);
+    if (key !== undefined) this.implementations.set(specId, { key, value: structuredClone(value) });
+    return value;
+  }
+
+  private readonly implementations = new Lru<string, { key: string; value: SectionImplementation }>(2000);
+
+  private async computeImplementation(specId: string): Promise<SectionImplementation> {
     const spec = await this.specs.get(specId);
     const out: SectionImplementation = {};
     const cache = new Map<string, Readonly<StoredSpec> | null | undefined>();
