@@ -111,6 +111,9 @@ interface Serving {
  * Every search, graph and index operation is a method taking the zod-validated input of
  * `@mandate/shared`, so the MCP tools wrap them 1:1.
  */
+/** Delay of the background sync after a commit (ms). */
+const SYNC_DEBOUNCE_MS = 250;
+
 export class IndexService {
   readonly db: DB;
   private _provider: EmbeddingProvider | null = null;
@@ -403,12 +406,14 @@ export class IndexService {
 
   /**
    * Debounced sync after a commit (non-blocking). A commit made through this server (an MCP / API write) embeds first;
-   * a pull ranks like any other new commit.
+   * a pull ranks like any other new commit. The delay lets a burst of commits become one sync and keeps the sync out
+   * of the way of the reads that follow a write (it shares their thread); a read that needs the index never waits
+   * for it: `ensureFresh` syncs at once.
    */
   schedule(reason: 'commit' | 'pull' = 'commit'): void {
     this.scheduled = Math.max(this.scheduled ?? 0, reason === 'commit' ? PRIORITY.write : PRIORITY.sync);
     clearTimeout(this.timer);
-    this.timer = setTimeout(() => void this.sync({ priority: this.takeScheduled(PRIORITY.sync) }).catch(() => undefined), 25);
+    this.timer = setTimeout(() => void this.sync({ priority: this.takeScheduled(PRIORITY.sync) }).catch(() => undefined), SYNC_DEBOUNCE_MS);
     this.timer.unref?.();
   }
 
@@ -495,6 +500,11 @@ export class IndexService {
 
   /** Wait until embedding is idle (CLI, tests). */
   async idle(): Promise<void> {
+    // A sync still waiting for its debounce runs now.
+    if (this.scheduled != null && !this.closed) {
+      clearTimeout(this.timer);
+      await this.sync({ priority: this.takeScheduled(PRIORITY.sync) }).catch(() => undefined);
+    }
     await this.chain;
     await this.queue?.idle();
     await this.flushSimilar();

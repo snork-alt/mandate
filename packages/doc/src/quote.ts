@@ -65,13 +65,30 @@ function normalizeQuote(quote: string): string {
   return out.trim();
 }
 
+/**
+ * The lines of a source and where its section markers are. Callers ask section after section of the same source, so
+ * the last one is kept (splitting a large document once per section made indexing quadratic). Read-only.
+ */
+let lastSource: { source: string; lines: string[]; markers: { id: string; line: number }[] } | undefined;
+export function sourceLines(source: string): { lines: readonly string[]; markers: readonly { id: string; line: number }[] } {
+  if (lastSource?.source === source) return lastSource;
+  const lines = source.replace(/\r\n?/g, '\n').split('\n');
+  const markers: { id: string; line: number }[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = MARKER_RE.exec(lines[i]!);
+    if (m) markers.push({ id: m[1]!, line: i });
+  }
+  lastSource = { source, lines, markers };
+  return lastSource;
+}
+
 /** Line range of a section's block (marker line through the line before the next marker). */
 export function sectionLineRange(source: string, sectionId: string): QuoteLocation | null {
-  const lines = source.replace(/\r\n?/g, '\n').split('\n');
-  const start = lines.findIndex((l) => MARKER_RE.exec(l)?.[1] === sectionId);
-  if (start < 0) return null;
-  let end = lines.findIndex((l, i) => i > start && MARKER_RE.test(l));
-  if (end < 0) end = lines.length;
+  const { lines, markers } = sourceLines(source);
+  const at = markers.findIndex((m) => m.id === sectionId);
+  if (at < 0) return null;
+  const start = markers[at]!.line;
+  let end = markers[at + 1]?.line ?? lines.length;
   while (end - 1 > start && lines[end - 1]!.trim() === '') end--;
   return { start: start + 1, end };
 }
@@ -83,7 +100,7 @@ export function sectionLineRange(source: string, sectionId: string): QuoteLocati
 export function locateQuote(source: string, quote: string, sectionId?: string): QuoteLocation | null {
   const needle = normalizeQuote(quote);
   if (needle.length < 2) return null;
-  const lines = source.replace(/\r\n?/g, '\n').split('\n');
+  const lines = sourceLines(source).lines as string[];
   let from = 0;
   let to = lines.length;
   if (sectionId) {
@@ -104,7 +121,7 @@ const FENCE_RE = /^\s*(`{3,}|~{3,})/;
 export function sectionBodyRange(source: string, sectionId: string): QuoteLocation | null {
   const range = sectionLineRange(source, sectionId);
   if (!range) return null;
-  const lines = source.replace(/\r\n?/g, '\n').split('\n');
+  const lines = sourceLines(source).lines;
   let start = range.start; // marker line (1-based)
   // skip marker, heading and blank lines
   start++;
@@ -120,7 +137,7 @@ export function sectionBodyRange(source: string, sectionId: string): QuoteLocati
 export function codeBlockRange(source: string, sectionId: string, code?: string): QuoteLocation | null {
   const range = sectionLineRange(source, sectionId);
   if (!range) return null;
-  const lines = source.replace(/\r\n?/g, '\n').split('\n');
+  const lines = sourceLines(source).lines;
   const want = code?.replace(/\n$/, '').trim();
   for (let i = range.start; i < range.end; i++) {
     const open = FENCE_RE.exec(lines[i]!);

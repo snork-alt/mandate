@@ -118,10 +118,50 @@ export class Indexer {
   /** Wipe derived tables and replay all of history (the embedding cache is kept). */
   async rebuild(): Promise<SyncResult> {
     clearDerived(this.db);
+    this.forgetMemory();
     return this.sync();
   }
 
   /** All parents of a commit (first parent first), recovered from first-parent diffs and reachability. */
+  /** In-memory copies of index state are only valid for the database as this process left it. */
+  private forgetMemory(): void {
+    this.ftsRows = undefined;
+    this.model = undefined;
+    this.stampUris = undefined;
+  }
+
+  /** PRAGMA data_version: changes when ANOTHER connection (or process) committed to the database. */
+  private dataVersion(): number {
+    return this.db.pragma('data_version', { simple: true }) as number;
+  }
+
+  /**
+   * Rowids of the full-text rows per source file. The FTS tables cannot look rows up by `source` (an UNINDEXED
+   * column: `DELETE ... WHERE source = ?` scans every stored text, ~0.3 s per changed file on a large project), so the
+   * rowids are read once per process and maintained on every insert / delete. Reloaded when another connection wrote.
+   */
+  private ftsRows?: { version: number; rows: Record<FtsTable, Map<string, number[]>> };
+  private ftsRowsOf(): Record<FtsTable, Map<string, number[]>> {
+    const version = this.dataVersion();
+    if (this.ftsRows?.version !== version) {
+      const rows = { fts_sections: new Map<string, number[]>(), fts_raw: new Map<string, number[]>() };
+      for (const t of FTS_TABLES) {
+        for (const r of this.db.prepare(`SELECT rowid AS id, source FROM ${t}`).all() as { id: number; source: string }[]) {
+          const list = rows[t].get(r.source);
+          if (list) list.push(r.id);
+          else rows[t].set(r.source, [r.id]);
+        }
+      }
+      this.ftsRows = { version, rows };
+    }
+    return this.ftsRows.rows;
+  }
+
+  /** Decoded specs, standards and components of the indexed head (rule edges need the whole model): kept between syncs. */
+  private model?: { head: string; version: number; docs: DocModel };
+
+  /** Document uris named by the commits indexed since the last `updateCurrent` (undefined until the first one ran). */
+  private stampUris?: Set<string>;
   private readonly parentCache = new Map<string, string[]>();
   async parentsOf(c: string): Promise<string[]> {
     const hit = this.parentCache.get(c);
@@ -159,15 +199,19 @@ export class Indexer {
     if (!head || head === state.head) return result;
 
     let rewrite: { oldHead: string; newHead: string; detectedAt: string; oldCommits: string[] } | null = null;
-    if (state.head && !(await this.git.resolveCommit(state.head).catch(() => null)) ) {
-      rewrite = { oldHead: state.head, newHead: head, detectedAt: new Date().toISOString(), oldCommits: [] };
-    } else if (state.head && !(await this.isAncestor(state.head, head))) {
-      rewrite = { oldHead: state.head, newHead: head, detectedAt: new Date().toISOString(), oldCommits: [] };
-    }
     let { commits, reachedStop } = await this.git.firstParentChain(state.head);
+    // The indexed head on HEAD's first-parent chain is an ancestor: only otherwise is ancestry asked from git.
+    if (state.head && !reachedStop) {
+      if (!(await this.git.resolveCommit(state.head).catch(() => null))) {
+        rewrite = { oldHead: state.head, newHead: head, detectedAt: new Date().toISOString(), oldCommits: [] };
+      } else if (!(await this.isAncestor(state.head, head))) {
+        rewrite = { oldHead: state.head, newHead: head, detectedAt: new Date().toISOString(), oldCommits: [] };
+      }
+    }
     if (rewrite || !reachedStop) {
       if (rewrite) rewrite.oldCommits = (this.db.prepare('SELECT sha FROM commits').all() as { sha: string }[]).map((r) => r.sha);
       clearDerived(this.db);
+      this.forgetMemory();
       state = this.state();
       result.rebuilt = true;
       ({ commits } = await this.git.firstParentChain(null));
@@ -183,7 +227,9 @@ export class Indexer {
       return readLogical(this.git, commit, p);
     };
     // Decoded specs and standards at the current point (rule edges need the whole model).
-    const model = this.loadModel();
+    const kept = this.model;
+    this.model = undefined; // set again when this sync completes
+    const model = kept && kept.head === state.head && kept.version === this.dataVersion() ? kept.docs : this.loadModel();
 
     for (const sha of commits) {
       // Commits merged in by this one, oldest first (topological).
@@ -253,6 +299,7 @@ export class Indexer {
       .prepare('UPDATE index_state SET head_commit = ?, head_seq = ?, last_sync_at = ?, last_error = ? WHERE id = 1')
       .run(head, ord, new Date().toISOString(), errors.length ? errors.slice(-5).join('\n') : null);
     result.headSeq = ord;
+    this.model = { head, version: this.dataVersion(), docs: model };
     return result;
   }
 
@@ -578,7 +625,10 @@ export class Indexer {
         .join('\n'),
     );
     const cu = db.prepare('INSERT OR IGNORE INTO commit_uris (sha, uri) VALUES (?, ?)');
-    for (const u of uris) cu.run(info.id, u);
+    for (const u of uris) {
+      cu.run(info.id, u);
+      this.stampUris?.add(u);
+    }
 
     const uri = buildNodeUri({ kind: 'commits', sha: info.id });
     const node = db.prepare('INSERT OR IGNORE INTO nodes (uri, kind, label, props, source, valid_from) VALUES (?, ?, ?, ?, ?, ?)');
@@ -704,26 +754,51 @@ export class Indexer {
     }
     if (!updates.length) return 0;
     const embed = this.embed;
-    db.transaction(() => {
+    const ftsRows = this.ftsRowsOf();
+    const dropFts = FTS_TABLES.map((t) => [t, db.prepare(`DELETE FROM ${t} WHERE rowid = ?`)] as const);
+    try {
+     db.transaction(() => {
       // Chunk texts before / after: new texts become embedding jobs, vanished ones lose theirs (same transaction).
       const oldHashes = new Set<string>();
       const newHashes = new Set<string>();
       const hashesOf = db.prepare('SELECT DISTINCT content_hash AS h FROM chunks WHERE source = ?');
       for (const u of updates) {
         for (const r of hashesOf.all(u.path) as { h: string }[]) oldHashes.add(r.h);
-        for (const t of ['docs', 'sections', 'symbols', 'code_refs', 'fts_sections', 'fts_raw', 'chunks']) db.prepare(`DELETE FROM ${t} WHERE source = ?`).run(u.path);
+        for (const t of ['docs', 'sections', 'symbols', 'code_refs', 'chunks']) db.prepare(`DELETE FROM ${t} WHERE source = ?`).run(u.path);
+        for (const [t, drop] of dropFts) {
+          for (const id of ftsRows[t].get(u.path) ?? []) drop.run(id);
+          ftsRows[t].delete(u.path);
+        }
         db.prepare('DELETE FROM files WHERE path = ?').run(u.path);
         if (!u.rec || !u.blob) continue;
         db.prepare('INSERT INTO files (path, blob, text) VALUES (?, ?, ?)').run(u.path, u.blob, u.text);
-        writeCurrent(db, u.rec);
+        writeCurrent(db, u.rec, (t, id) => {
+          const list = ftsRows[t].get(u.path);
+          if (list) list.push(id);
+          else ftsRows[t].set(u.path, [id]);
+        });
         for (const c of u.rec.chunks) newHashes.add(c.contentHash);
       }
       if (embed) enqueueHashes(db, embed, [...newHashes].filter((h) => !oldHashes.has(h)), priority);
       forgetHashes(db, [...oldHashes].filter((h) => !newHashes.has(h)));
       db.exec('DELETE FROM symbols_trgm; INSERT INTO symbols_trgm (name) SELECT DISTINCT name FROM symbols;');
-      db.exec(`UPDATE docs SET (updated_commit, updated_at) = (
-        SELECT c.sha, c.date FROM commit_uris cu JOIN commits c ON c.sha = cu.sha WHERE cu.uri = docs.uri ORDER BY c.seq DESC, c.mainline DESC LIMIT 1)`);
-    })();
+      // The last commit of each document: recomputed for the rows written above (their stamp is empty) and for the
+      // documents the commits indexed by this process named; for every document on the first sync of a process.
+      const latest = `(updated_commit, updated_at) = (
+        SELECT c.sha, c.date FROM commit_uris cu JOIN commits c ON c.sha = cu.sha WHERE cu.uri = docs.uri ORDER BY c.seq DESC, c.mainline DESC LIMIT 1)`;
+      const named = this.stampUris;
+      if (!named) db.exec(`UPDATE docs SET ${latest}`);
+      else {
+        db.exec(`UPDATE docs SET ${latest} WHERE updated_commit IS NULL`);
+        const one = db.prepare(`UPDATE docs SET ${latest} WHERE uri = ?`);
+        for (const uri of named) one.run(uri);
+      }
+      this.stampUris = new Set();
+     })();
+    } catch (e) {
+      this.forgetMemory(); // rolled back: the rowids recorded above are not in the database
+      throw e;
+    }
     return updates.length;
   }
 }
@@ -782,7 +857,10 @@ function appliesEdges(m: Model): EdgeRow[] {
   }));
 }
 
-function writeCurrent(db: DB, rec: FileRecords): void {
+const FTS_TABLES = ['fts_sections', 'fts_raw'] as const;
+type FtsTable = (typeof FTS_TABLES)[number];
+
+function writeCurrent(db: DB, rec: FileRecords, onFtsRow?: (table: FtsTable, rowid: number) => void): void {
   const src = rec.path;
   const doc = db.prepare(
     `INSERT OR REPLACE INTO docs (uri, kind, id, title, summary, status, category, repo, tags, standards, owner, priority, props, path, line_start, line_end, source)
@@ -806,8 +884,8 @@ function writeCurrent(db: DB, rec: FileRecords): void {
   const fts = db.prepare('INSERT INTO fts_sections (uri, source, title, summary, body, symbols) VALUES (?, ?, ?, ?, ?, ?)');
   const raw = db.prepare('INSERT INTO fts_raw (uri, source, body) VALUES (?, ?, ?)');
   for (const f of rec.fts) {
-    fts.run(f.uri, src, f.title, f.summary, f.body, f.symbols);
-    raw.run(f.uri, src, f.raw);
+    onFtsRow?.('fts_sections', Number(fts.run(f.uri, src, f.title, f.summary, f.body, f.symbols).lastInsertRowid));
+    onFtsRow?.('fts_raw', Number(raw.run(f.uri, src, f.raw).lastInsertRowid));
   }
   const ch = db.prepare(
     'INSERT INTO chunks (uri, doc_uri, chunk_index, kind, line_start, line_end, content_hash, text, prefix, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',

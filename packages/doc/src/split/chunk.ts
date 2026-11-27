@@ -4,7 +4,7 @@ import type { Code, List, Nodes, Root, RootContent, Table } from 'mdast';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import { gfmFromMarkdown } from 'mdast-util-gfm';
 import { gfm } from 'micromark-extension-gfm';
-import { sectionLineRange } from '../quote.js';
+import { sectionLineRange, sourceLines } from '../quote.js';
 import type { SectionTypeRegistry } from '../registry.js';
 import type { Section } from '../schema.js';
 import { estimateTokens, type Tokenizer } from '../tokens.js';
@@ -352,7 +352,7 @@ function markdownUnits(body: string, lineOf: (offset: number) => number, ctx: Ct
 export function bodyStartLine(source: string, sectionId: string, fenced: boolean): number | null {
   const range = sectionLineRange(source, sectionId);
   if (!range) return null;
-  const lines = source.replace(/\r\n?/g, '\n').split('\n');
+  const lines = sourceLines(source).lines;
   let i = range.start; // 0-based index of the line after the marker
   const skipBlank = () => {
     while (i < lines.length && lines[i]!.trim() === '') i++;
