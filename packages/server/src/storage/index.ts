@@ -2,7 +2,7 @@ import { inheritedOf } from './work-order-plan.js';
 import { auditSchema, type StoredAudit, componentSchema, type StoredComponent, verificationRecordSchema, type VerificationRecord, feedbackSchema, workOrderDocSchema, specSchema, standardSchema, type StoredFeedback, type StoredWorkOrderDoc, type WorkOrder, type StoredSpec, type StoredStandard } from '@mandate/shared';
 import type { GitStore } from '../git/GitStore.js';
 import type { DocFormat } from '@mandate/doc';
-import { auditCodec, auditFormat, componentCodec, componentFormat, specCodec, specFormat, standardCodec, standardFormat, workOrderCodec, workOrderFormat } from './codecs.js';
+import { auditCodec, componentCodec, scanFormats, specCodec, standardCodec, workOrderCodec } from './codecs.js';
 import { CommentService } from './comments.js';
 import { QuestionService } from './questions.js';
 import { MemoryHeartbeats, type HeartbeatStore } from './heartbeats.js';
@@ -24,9 +24,12 @@ import { AuditService } from './audits.js';
 import { LineageAnnotationService } from './lineage-annotations.js';
 import { INTEGRITY_SNOOZES_FILE, integritySnoozeSchema, LINEAGE_ANNOTATIONS_FILE, lineageAnnotationSchema, type IntegritySnooze, type LineageAnnotation } from '@mandate/shared';
 import { IntegritySnoozeService } from './integrity-snoozes.js';
+import { StorageState } from './state.js';
 
 export interface Storage {
   git: GitStore;
+  /** Generation of the stored state and per-generation memo (state.ts). */
+  state: StorageState;
   /** Serializes all working-tree writes, commits and syncs. */
   lock: Mutex;
   specs: MarkdownDirRepository<StoredSpec>;
@@ -84,6 +87,27 @@ export interface StorageOptions {
 
 export function createStorage(git: GitStore, opts: StorageOptions = {}): Storage {
   const lock = opts.lock ?? new Mutex();
+  const state = new StorageState(git, lock);
+  // Our own commits and pulls: a new generation at once, also for a caller that already checked it (state.ts).
+  {
+    const commit = git.commit.bind(git);
+    git.commit = async (...args) => {
+      state.touch();
+      try {
+        return await commit(...args);
+      } finally {
+        state.touch();
+      }
+    };
+    const pull = git.pull.bind(git);
+    git.pull = async () => {
+      try {
+        return await pull();
+      } finally {
+        state.touch();
+      }
+    };
+  }
   // Integrity: the gate + incremental update run inside the write lock of every repository (wired below).
   let integrityRef: IntegrityService | undefined;
   const hook = <T extends { id: string }>(kind: IntegrityKind | null) => ({
@@ -92,7 +116,21 @@ export function createStorage(git: GitStore, opts: StorageOptions = {}): Storage
   });
   // Former document ids (git history) are never reused, also by generated ids.
   const everIds = (dir: string) => async (id: string) => (await git.fileHistory([dir])).has(`${dir}/${id}.md`);
-  const heartbeats = opts.heartbeats ?? new MemoryHeartbeats();
+  // Claim heartbeats are runtime state outside the repository: every change is a new generation.
+  const heartbeats: HeartbeatStore = opts.heartbeats ?? new MemoryHeartbeats();
+  {
+    const set = heartbeats.set.bind(heartbeats);
+    heartbeats.set = (...args) => {
+      set(...args);
+      state.touch();
+    };
+    const clear = heartbeats.clear.bind(heartbeats);
+    heartbeats.clear = (id) => {
+      clear(id);
+      state.touch();
+    };
+    state.also(() => `${heartbeats.startedAt}:${heartbeats.previousAliveAt ?? ''}`);
+  }
   // Every commit is checked against closed feedback (no new `Feedback:` trailers for closed items).
   let feedbackService: FeedbackService | undefined;
   let verificationService: VerificationService | undefined;
@@ -129,13 +167,7 @@ export function createStorage(git: GitStore, opts: StorageOptions = {}): Storage
     // Structure, transitions, the freeze of closed work orders, claims, pins (inside the write lock).
     beforeWrite: (next, current, ctx) => workOrderService!.beforeWrite(next, current, ctx),
   });
-  const history = new HistoryService(git, ['specs', 'standards', 'components', 'audits', 'work-orders'], {
-    specs: specFormat as DocFormat<unknown, unknown>,
-    standards: standardFormat as DocFormat<unknown, unknown>,
-    components: componentFormat as DocFormat<unknown, unknown>,
-    audits: auditFormat as DocFormat<unknown, unknown>,
-    'work-orders': workOrderFormat as DocFormat<unknown, unknown>,
-  });
+  const history = new HistoryService(git, ['specs', 'standards', 'components', 'audits', 'work-orders'], scanFormats as Record<string, DocFormat<unknown, unknown>>);
   let auditService: AuditService | undefined;
   const audits = new MarkdownDirRepository<StoredAudit>('audits', auditCodec, {
     label: 'audit',
@@ -265,26 +297,28 @@ export function createStorage(git: GitStore, opts: StorageOptions = {}): Storage
   };
   linkService.components = components;
   feedbackService = new FeedbackService(feedback, { specs, standards, components }, git, history, {
-    specs: specFormat as DocFormat<unknown, unknown>,
-    standards: standardFormat as DocFormat<unknown, unknown>,
-    components: componentFormat as DocFormat<unknown, unknown>,
+    specs: scanFormats.specs as DocFormat<unknown, unknown>,
+    standards: scanFormats.standards as DocFormat<unknown, unknown>,
+    components: scanFormats.components as DocFormat<unknown, unknown>,
   });
   feedbackService.verifications = () => verifications.list();
   const fs = feedbackService;
-  const model = async (): Promise<Model> => {
-    const authors = await fs.authors_();
-    // Acceptors are only derived while the held acceptor rule is on (history reads).
-    const acceptors = waiverPolicy.acceptorMustDiffer ? await fs.acceptors_() : new Map<string, string | null>();
-    return {
-      specs: await specs.list(),
-      standards: await standards.list(),
-      components: await components.list(),
-      workOrders: await workOrders.list(),
-      feedback: await feedback.list(),
-      feedbackAuthor: (id) => authors.get(id) ?? null,
-      feedbackAcceptor: (id) => acceptors.get(id) ?? null,
-    };
-  };
+  // One snapshot per generation, shared (and frozen): every derived view starts from it.
+  const model = (): Promise<Model> =>
+    state.memo(`model:${waiverPolicy.acceptorMustDiffer}`, async (): Promise<Model> => {
+      const authors = await fs.authors_();
+      // Acceptors are only derived while the held acceptor rule is on (history reads).
+      const acceptors = waiverPolicy.acceptorMustDiffer ? await fs.acceptors_() : new Map<string, string | null>();
+      return {
+        specs: await specs.list(),
+        standards: await standards.list(),
+        components: await components.list(),
+        workOrders: await workOrders.list(),
+        feedback: await feedback.list(),
+        feedbackAuthor: (id) => authors.get(id) ?? null,
+        feedbackAcceptor: (id) => acceptors.get(id) ?? null,
+      };
+    });
   linkService.model = model;
   verificationService.model = model;
   docRules = new DocRules({
@@ -311,6 +345,7 @@ export function createStorage(git: GitStore, opts: StorageOptions = {}): Storage
   feedbackService.audit = (id) => audits.get(id).catch(() => null) as never;
   return {
     git,
+    state,
     lock,
     specs,
     standards,
