@@ -13,11 +13,11 @@ import {
 } from '@mandate/shared';
 import { defineTool, type ToolContext } from '../define.js';
 import { projectOverview } from '../../storage/overview.js';
-import { lineageCoverage } from '../../index/lineage-backfill.js';
+import { lineageCoverageSince, type lineageCoverage } from '../../index/lineage-backfill.js';
 import type { DB } from '../../index/db.js';
 
-/** Cause coverage per index DB, recomputed only when the indexed history grows. */
-const lineageCache = new WeakMap<DB, { seq: number; value: ReturnType<typeof lineageCoverage> }>();
+/** Cause coverage per index DB: extended by the newly indexed commits when the indexed history grows. */
+const lineageCache = new WeakMap<DB, { seq: number; report: ReturnType<typeof lineageCoverage> }>();
 /** How far the index has read the history (the overview's cause coverage comes from the index). */
 function indexSeq(ctx: ToolContext): number | null {
   const db = ctx.index?.db;
@@ -32,12 +32,9 @@ function indexSeq(ctx: ToolContext): number | null {
 function cachedLineage(ctx: ToolContext) {
   const db = ctx.index?.db;
   if (!db) return null;
-  const seq = (db.prepare('SELECT coalesce(max(seq), 0) AS s FROM commits').get() as { s: number }).s;
-  const hit = lineageCache.get(db);
-  if (hit && hit.seq === seq) return hit.value;
-  const value = lineageCoverage(db);
-  lineageCache.set(db, { seq, value });
-  return value;
+  const next = lineageCoverageSince(db, lineageCache.get(db));
+  lineageCache.set(db, next);
+  return next.report;
 }
 
 export const viewTools = [

@@ -59,6 +59,8 @@ export const graphTools = [
     description: `Resolve any ref to its graph node: kind, label, props, canonical ref, live/deleted and edges grouped by kind. ${REFS}
 Example: {"uri":"mandate://specs/login-sso/sections/auth-flow"}`,
     input: graphNodeInputSchema,
+    // The index is synced to HEAD before every read (ensureFresh): the result is a function of the stored state.
+    memo: {},
     run: (a, ctx) => needIndex(ctx).graphNode(a),
   }),
   defineTool({
@@ -68,6 +70,7 @@ Example: {"uri":"mandate://specs/login-sso/sections/auth-flow"}`,
     description: `Nodes around a node: kinds (edge kinds, e.g. has_section, depends_on, follows, spec_depends_on, uses_standard, references_code, covers, acts_on, changed), direction, depth. Paginated. ${REFS}
 Example: {"uri":"mandate://specs/login-sso","kinds":["uses_standard","spec_depends_on"],"depth":2}`,
     input: graphNeighborsInputSchema,
+    memo: {},
     run: (a, ctx) => needIndex(ctx).graphNeighbors(a),
   }),
   defineTool({

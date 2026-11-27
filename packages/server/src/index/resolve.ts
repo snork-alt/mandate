@@ -167,13 +167,22 @@ export const toEdge = (e: EdgeRow): GraphEdge => ({
 
 /** Latest row of a node at `seq` (any row when seq is null: deleted nodes keep their last state). */
 export function nodeRow(db: DB, uri: string, seq: number | null): NodeRow | null {
-  const r = (
-    seq === null
-      ? db.prepare('SELECT * FROM nodes WHERE uri = ? ORDER BY valid_to IS NULL DESC, valid_from DESC LIMIT 1').get(uri)
-      : db.prepare('SELECT * FROM nodes WHERE uri = ? AND valid_from <= ? ORDER BY valid_from DESC LIMIT 1').get(uri, seq)
-  ) as NodeRow | undefined;
+  let q = nodeRowStatements.get(db);
+  if (!q) {
+    q = {
+      // The open row first, else the newest closed one: the same order as `valid_to IS NULL DESC, valid_from DESC`,
+      // without reading and sorting every version of the node (a spec edited 700 times has 700 rows).
+      open: db.prepare('SELECT * FROM nodes WHERE uri = ? AND valid_to IS NULL ORDER BY valid_from DESC LIMIT 1'),
+      last: db.prepare('SELECT * FROM nodes WHERE uri = ? ORDER BY valid_from DESC LIMIT 1'),
+      at: db.prepare('SELECT * FROM nodes WHERE uri = ? AND valid_from <= ? ORDER BY valid_from DESC LIMIT 1'),
+    };
+    nodeRowStatements.set(db, q);
+  }
+  const r = (seq === null ? (q.open.get(uri) ?? q.last.get(uri)) : q.at.get(uri, seq)) as NodeRow | undefined;
   return r ?? null;
 }
+type Statement = { get(...args: unknown[]): unknown };
+const nodeRowStatements = new WeakMap<DB, { open: Statement; last: Statement; at: Statement }>();
 
 export function nodeExists(db: DB, uri: string, seq: number | null): boolean {
   const v = valid('n', seq);

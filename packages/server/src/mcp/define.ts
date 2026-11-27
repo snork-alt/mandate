@@ -369,7 +369,10 @@ async function withContributors(name: string, args: Record<string, unknown>, res
   const kind = CONTRIBUTOR_TOOLS[name];
   const ref = /mandate:\/\//.test(raw) ? raw : kind ? `mandate://${kind}/${raw}` : raw;
   try {
-    const c = await ctx.index.contributors({ refs: [ref], depth: 2 });
+    // The index is synced to HEAD before it answers: one lookup per generation of the stored state and reference.
+    const index = ctx.index;
+    const lookup = () => index.contributors({ refs: [ref], depth: 2 });
+    const c = ctx.storage?.state ? await ctx.storage.state.memo(`contributors:${ref}`, lookup, MEMO_TTL_MS) : await lookup();
     const list = Object.values(c.contributors)[0] ?? [];
     const out = okResult({ ...body, contributors: list });
     return { ...out, content: [...out.content, ...(res.content ?? []).slice(1)] };

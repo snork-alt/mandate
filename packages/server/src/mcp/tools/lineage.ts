@@ -18,6 +18,8 @@ export const lineageTools = [
 Walks recorded causes (write \`cause\`, Request / Work-Order / Verification / Audit trailers), oriented cause -> effect. Nodes carry layer (<0 causes, 0 element, >0 effects), status, createdAt / createdBy; edges have recorded: true for write-time causes; summary.text is a one-line digest. structure: true adds structural edges (has_section, depends_on, affects, covers, ...); story: true adds chronological events[]; hideHistory hides commits / versions / agents. ${REFS}
 Example: {"ref":"mandate://requests/fb-01J...","direction":"down"}`,
     input: lineageInputSchema,
+    // The index is synced to HEAD before every read (ensureFresh): the result is a function of the stored state.
+    memo: {},
     run: (a, ctx) => needIndex(ctx).lineage(a),
   }),
   defineTool({
@@ -77,6 +79,7 @@ Example: {"ref":"mandate://code/app/src/auth/session.ts#L10-L40"}`,
 Direct: wrote to the element, its sections, comments or verifications (roles, count, last time, agents). Indirect (kind via): contributed to a recorded cause within depth hops, with the chain; both = direct with alsoVia. Up to 100 refs.
 Example: {"refs":["mandate://standards/security-baseline/sections/r-mfa"],"depth":2}`,
     input: contributorsInputSchema,
+    memo: {},
     run: (a, ctx) => needIndex(ctx).contributors(a),
   }),
   defineTool({

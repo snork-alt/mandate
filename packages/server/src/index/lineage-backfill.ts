@@ -90,12 +90,9 @@ export function isContentEdit(changed: Changed[]): boolean {
   return changed.some((c) => CONTENT_DOC.test(c.uri) && c.action === 'modified' && c.kinds.includes('text'));
 }
 
-/** Cause coverage of the indexed history (mainline commits). */
-export function lineageCoverage(db: DB): CoverageReport {
-  const commits = commitsOf(db);
-  const changed = changedOf(db);
-  const caused = causedSet(db);
-  const r: CoverageReport = { commits: commits.length, commitsWithCause: 0, contentEdits: 0, contentEditsWithCause: 0, contentEditsNeedingCause: 0, contentEditsNeedingCauseWithCause: 0 };
+/** Add the commits' share to a coverage report. */
+function tally(db: DB, r: CoverageReport, commits: CommitRow[], changed: Map<string, Changed[]>, caused: Map<string, string[]>): void {
+  r.commits += commits.length;
   for (const c of commits) {
     const has = (caused.get(c.sha) ?? []).length > 0;
     if (has) r.commitsWithCause++;
@@ -107,7 +104,58 @@ export function lineageCoverage(db: DB): CoverageReport {
     r.contentEditsNeedingCause++;
     if (has) r.contentEditsNeedingCauseWithCause++;
   }
+}
+
+/** Cause coverage of the indexed history (mainline commits). */
+export function lineageCoverage(db: DB): CoverageReport {
+  const r: CoverageReport = { commits: 0, commitsWithCause: 0, contentEdits: 0, contentEditsWithCause: 0, contentEditsNeedingCause: 0, contentEditsNeedingCauseWithCause: 0 };
+  tally(db, r, commitsOf(db), changedOf(db), causedSet(db));
   return r;
+}
+
+const COMMIT_URI = 'mandate://commits/';
+
+/**
+ * The coverage after more commits were indexed, from the report at `prev.seq`: only the new commits are read (the
+ * full report reads every commit and every changed / caused_by edge of the history: ~190 ms per commit on a project
+ * with 6,000 commits). Anything that is not "more mainline commits on top" gives the full report: an index rebuild,
+ * a cause recorded for an older commit (a lineage annotation), side-branch commits.
+ */
+export function lineageCoverageSince(db: DB, prev: { seq: number; report: CoverageReport } | undefined): { seq: number; report: CoverageReport } {
+  const seq = (db.prepare('SELECT coalesce(max(seq), 0) AS s FROM commits').get() as { s: number }).s;
+  const full = () => ({ seq, report: lineageCoverage(db) });
+  if (!prev || seq < prev.seq) return full();
+  if (seq === prev.seq) return prev;
+  const commits = commitsAfter(db, prev.seq);
+  const total = (db.prepare('SELECT count(*) AS n FROM commits WHERE seq > 0').get() as { n: number }).n;
+  if (prev.report.commits + commits.length !== total) return full();
+  const shas = new Set(commits.map((c) => c.sha));
+  const edges = db.prepare("SELECT from_uri, to_uri, kind, props FROM edges WHERE valid_from > ? AND kind IN ('changed', 'caused_by') AND from_uri LIKE 'mandate://commits/%'").all(prev.seq) as { from_uri: string; to_uri: string; kind: string; props: string | null }[];
+  const changed = new Map<string, Changed[]>();
+  const caused = new Map<string, string[]>();
+  for (const e of edges) {
+    const sha = e.from_uri.slice(COMMIT_URI.length);
+    if (!shas.has(sha)) return full(); // an edge of an older commit appeared
+    if (e.kind === 'caused_by') caused.set(sha, [...(caused.get(sha) ?? []), e.to_uri]);
+    else {
+      const p = parseJson<{ action?: string; changeKinds?: string[]; merge?: boolean }>(e.props, {});
+      if (p.merge) continue;
+      const list = changed.get(sha) ?? [];
+      if (!list.some((x) => x.uri === e.to_uri)) list.push({ uri: e.to_uri, action: p.action ?? 'modified', kinds: p.changeKinds ?? [] });
+      changed.set(sha, list);
+    }
+  }
+  const report = { ...prev.report };
+  tally(db, report, commits, changed, caused);
+  return { seq, report };
+}
+
+function commitsAfter(db: DB, seq: number): CommitRow[] {
+  return (db.prepare('SELECT sha, seq, date, subject, body, trailers, agent FROM commits WHERE seq > ? ORDER BY seq').all(seq) as (Omit<CommitRow, 'trailers'> & { trailers: string })[]).map((r) => ({
+    ...r,
+    body: r.body ?? '',
+    trailers: parseJson<Record<string, string>>(r.trailers, {}),
+  }));
 }
 
 const ms = (s: string | undefined | null) => (s ? Date.parse(s) : NaN);
