@@ -49,6 +49,7 @@ Example: {}`,
     description: `Mandate repo status: branch, HEAD, remote, uncommitted files, integrity report and autoPush state (ahead / behind, last push, next push, last error).
 Example: {}`,
     input: gitStatusInputSchema,
+    memo: { ttlMs: 2_000 },
     run: async (_a, ctx) => ({ ...(await ctx.storage.git.status()), integrity: await ctx.storage.integrity.current(), ...(ctx.autoPush ? { autoPush: await ctx.autoPush.status() } : {}) }),
   }),
   defineTool({

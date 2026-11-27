@@ -26,6 +26,7 @@ import { CauseError, resolveCauses } from '../storage/causes.js';
 import { collectIntegrity } from '../storage/integrity.js';
 import { takePresetIds, withPresetIds } from '../storage/preset-ids.js';
 import { userDirectory } from '../auth/users.js';
+import { readScope } from '../storage/state.js';
 
 /** Agent name of decisions recorded from the web UI. */
 export const UI_AGENT = 'mandate-ui';
@@ -209,6 +210,14 @@ export interface ToolDef<S extends z.ZodType = z.ZodType> {
   /** Write tools: causes implied by the arguments (e.g. a work order's `reason`), recorded with `cause` (L-2). */
   causes?: (args: z.output<S>) => string[] | undefined;
   run(args: z.output<S>, ctx: ToolContext): Promise<unknown>;
+  /**
+   * Read tools whose result depends only on the stored state (storage/state.ts: the data repository, claim
+   * heartbeats), the arguments and what `key` returns: the result is computed once per generation of that state and
+   * shared, frozen, by every identical call (concurrent ones included). `key`: any other input of the result (index
+   * state, settings; must be cheap). `ttlMs`: how long a result may be served while nothing changed, for results that
+   * also depend on the clock (default 15 s). `ui`: only for the web UI session (the result differs per agent).
+   */
+  memo?: { key?: (args: z.output<S>, ctx: ToolContext) => unknown; ttlMs?: number; ui?: boolean };
   /** Merged tools (tool-sets.ts): the listed input schema (the targets' schemas merged). */
   jsonSchema?: Tool['inputSchema'];
   /** Merged tools: the per-type tool and arguments a call runs (validation, errors and results are that tool's). */
@@ -492,11 +501,12 @@ export function setToolLog(fn: typeof toolLog): void {
 const SLOW_TOOL_MS = 300;
 
 export async function callTool(def: AnyToolDef, rawArgs: unknown, ctx: ToolContext): Promise<CallToolResult> {
-  if (!toolLog) return callToolInner(def, rawArgs, ctx);
+  // One read scope per call: the stored state's generation is checked once and reused until this call writes.
+  if (!toolLog) return readScope(() => callToolInner(def, rawArgs, ctx));
   const t0 = performance.now();
   let res: CallToolResult | undefined;
   try {
-    res = await callToolInner(def, rawArgs, ctx);
+    res = await readScope(() => callToolInner(def, rawArgs, ctx));
     return res;
   } finally {
     const ms = Math.round(performance.now() - t0);
@@ -521,7 +531,15 @@ async function callToolInner(def: AnyToolDef, rawArgs: unknown, ctx: ToolContext
   }
   await flowNews(def, ctx);
   await claimNews(ctx);
-  const res = await runCall(def, rawArgs, ctx);
+  // A write or ops tool may change state outside the data repository (settings, runtime stores): memoized reads
+  // (storage/state.ts) never outlive it.
+  if (def.kind !== 'read') ctx.storage?.state?.touch();
+  let res: CallToolResult;
+  try {
+    res = await runCall(def, rawArgs, ctx);
+  } finally {
+    if (def.kind !== 'read') ctx.storage?.state?.touch();
+  }
   // Its own flow change: record the new setting silently.
   if (FLOW_SET_TOOLS.has(def.name)) await flowNews(def, ctx);
   return withNews(def, rawArgs, ctx, res);
@@ -551,7 +569,7 @@ async function runCall(def: AnyToolDef, rawArgs: unknown, ctx: ToolContext): Pro
     return errorResult({ code: 'forbidden', message: 'the web UI session is read-only', path: 'name', hint: `${def.name} needs an agent key: Authorization: Bearer <key> on this project's endpoint` });
   }
   if (def.kind !== 'write') {
-    const res = await runTool(def, args, ctx, keys);
+    const res = await runRead(def, args, ctx, keys);
     return CONTRIBUTOR_TOOLS[def.name] !== undefined ? withContributors(def.name, args as Record<string, unknown>, res, ctx) : res;
   }
   const ui = ctx.principal?.kind === 'ui';
@@ -628,6 +646,44 @@ async function addressesWarning(ctx: ToolContext, args: Record<string, unknown>)
     if (fb && ((fb.targets ?? []) as string[]).length && !((fb.targets ?? []) as string[]).some((t) => t === docUri || t.startsWith(`${docUri}/`))) off.push(id);
   }
   return off.length ? `request_target_mismatch: ${off.join(', ')} target${off.length === 1 ? 's' : ''} nothing in ${docUri.replace('mandate://', '')}; addresses records it as the cause of this change (lineage), so pass only the request this edit applies` : null;
+}
+
+const MEMO_TTL_MS = 15_000;
+
+/** A failed memoized call: carried out of the memo (failures are never kept) and returned as the call's result. */
+class MemoMiss extends Error {
+  constructor(readonly result: CallToolResult) {
+    super('tool error');
+  }
+}
+
+/** A read tool call; tools that declare `memo` share one frozen result per generation of the stored state. */
+async function runRead(def: AnyToolDef, args: unknown, ctx: ToolContext, keys: string[]): Promise<CallToolResult> {
+  const m = def.memo;
+  const state = ctx.storage?.state;
+  if (!m || !state || process.env.MANDATE_TOOL_MEMO === '0' || (m.ui && ctx.principal?.kind !== 'ui')) return runTool(def, args, ctx, keys);
+  let key: string;
+  try {
+    key = `tool:${def.name}:${JSON.stringify(args)}:${JSON.stringify(m.key?.(args, ctx) ?? null)}`;
+  } catch {
+    return runTool(def, args, ctx, keys);
+  }
+  try {
+    const res = await state.memo(
+      key,
+      async () => {
+        const r = await runTool(def, args, ctx, keys);
+        if (r.isError) throw new MemoMiss(r);
+        return r;
+      },
+      m.ttlMs ?? MEMO_TTL_MS,
+    );
+    // The envelope is the caller's own; the payload stays shared and frozen.
+    return { ...res, content: [...res.content] };
+  } catch (e) {
+    if (e instanceof MemoMiss) return e.result;
+    throw e;
+  }
 }
 
 async function runTool(def: AnyToolDef, args: unknown, ctx: ToolContext, keys: string[], write = false, extraWarning: unknown = null): Promise<CallToolResult> {

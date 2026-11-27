@@ -344,6 +344,8 @@ export function projectOpener(app: Pick<AppConfig, 'embedding'> & { publicUrl?: 
       ...(o.log ? { log: o.log } : {}),
       ...(o.autoPushTimers ?? {}),
     });
+    // Whatever an event reports (a push, an integrity change, an outside commit) may show in a memoized read.
+    activity.subscribe(() => storage.state.touch());
     await activity.start();
     autoPush.start();
     // Integrity, always checked: startup + periodic full re-checks; after outside commits / pulls / merges (HEAD moved

@@ -150,6 +150,7 @@ Example: {"ref":"mandate://components/auth-service/sections/responsibility"}`,
     description: `The generated architecture view (mandate://architecture): components by layer (default order ${DEFAULT_LAYER_ORDER.join(' > ')}), parent / children, depends_on edges (violation: an upward edge) and, at HEAD, overlays (work orders, claims, specs, feedback, drift, blocked, failing). Options: at (commit), compare (older commit), focus (component id), includeArchived, format graph | mermaid.
 Example: {"focus":"auth-service","format":"mermaid"}`,
     input: architectureGetInputSchema,
+    memo: {},
     run: (a, ctx) => ctx.storage.architecture.get(a),
   }),
   defineTool({

@@ -143,6 +143,7 @@ Example: {"spec":"login-sso","state":["failing","stale"]}`,
     description: `Commit history of a spec, standard, work order or request, newest first (subject, author, trailers, change kinds). A section ref returns only commits changing it, with action and what changed.
 Example: {"ref":"mandate://specs/login-sso","limit":20}`,
     input: historyGetInputSchema,
+    memo: {},
     run: (a, ctx) => ctx.reads.historyGet(a),
   }),
   defineTool({

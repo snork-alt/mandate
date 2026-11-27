@@ -18,6 +18,17 @@ import type { DB } from '../../index/db.js';
 
 /** Cause coverage per index DB, recomputed only when the indexed history grows. */
 const lineageCache = new WeakMap<DB, { seq: number; value: ReturnType<typeof lineageCoverage> }>();
+/** How far the index has read the history (the overview's cause coverage comes from the index). */
+function indexSeq(ctx: ToolContext): number | null {
+  const db = ctx.index?.db;
+  if (!db) return null;
+  try {
+    return (db.prepare('SELECT coalesce(max(seq), 0) AS s FROM commits').get() as { s: number }).s;
+  } catch {
+    return null;
+  }
+}
+
 function cachedLineage(ctx: ToolContext) {
   const db = ctx.index?.db;
   if (!db) return null;
@@ -37,6 +48,7 @@ export const viewTools = [
     description: `Project state in one call: maturity distribution, needs-attention counts (failing / outdated / blocked specs, must findings, stale claims, integrity), work in progress, blocked items and their blockers, pending decisions and coverage.
 Example: {}`,
     input: projectOverviewInputSchema,
+    memo: { key: (_a, ctx) => indexSeq(ctx) },
     run: (a, ctx) => projectOverview(ctx.storage, a, { lineage: () => cachedLineage(ctx) }),
   }),
   defineTool({
@@ -46,6 +58,7 @@ Example: {}`,
     description: `Every entity of a kind as full objects with git times and list rollups. Not paginated: agents should prefer spec_list / search.
 Example: {"kind":"specs"}`,
     input: docListInputSchema,
+    memo: {},
     run: (a, ctx) => ctx.views.list(a),
   }),
   defineTool({
@@ -55,6 +68,7 @@ Example: {"kind":"specs"}`,
     description: `One spec, standard or component as the full stored object plus git times, verification, links, backlinks and derived states (work orders / requests: use their get tools).
 Example: {"kind":"specs","id":"login-sso"}`,
     input: docGetInputSchema,
+    memo: {},
     run: (a, ctx) => ctx.views.get(a),
   }),
   defineTool({
@@ -91,6 +105,7 @@ Example: {"id":"security-baseline"}`,
     description: `Per-section implementation state of a spec: implementedCommit and outdated.
 Example: {"id":"login-sso"}`,
     input: specImplementationInputSchema,
+    memo: {},
     run: (a, ctx) => ctx.views.specImplementation(a),
   }),
   defineTool({
@@ -100,6 +115,7 @@ Example: {"id":"login-sso"}`,
     description: `Requests targeting one spec, standard or component, with open + accepted counts per section ("" = whole doc).
 Example: {"kind":"specs","id":"login-sso"}`,
     input: docFeedbackInputSchema,
+    memo: {},
     run: (a, ctx) => ctx.views.docFeedback(a),
   }),
   defineTool({
