@@ -1,5 +1,6 @@
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
+import { fileStamp } from './file-stamp.js';
 import path from 'node:path';
 import { Lru } from './lru.js';
 import { GitBackedRepository, InvalidFileError, type BaseEntity, type RepositoryDeps } from './GitBackedRepository.js';
@@ -16,6 +17,8 @@ const DECODED_CACHE_SIZE = 2000;
 export class MarkdownDirRepository<T extends BaseEntity> extends GitBackedRepository<T> {
   /** Decoded files by path + content hash: unchanged files are not re-parsed. Callers get a clone (they may mutate). */
   private readonly decoded = new Lru<string, T>(DECODED_CACHE_SIZE);
+  /** File text (and its decoded entity) by id, valid while the file's stamp is unchanged (file-stamp.ts). */
+  private readonly files = new Map<string, { stamp: string; raw: string; entity?: T }>();
 
   constructor(
     readonly dir: string,
@@ -57,11 +60,30 @@ export class MarkdownDirRepository<T extends BaseEntity> extends GitBackedReposi
 
   /** The stored file's text, or null when it does not exist. */
   async raw(id: string): Promise<string | null> {
+    return (await this.file(id))?.raw ?? null;
+  }
+
+  /** The file as read now: from memory when its stamp says it did not change since the last read. */
+  private async file(id: string): Promise<{ raw: string; entity?: T; stamp: string | null } | null> {
+    const abs = this.absPath(id);
+    const stamp = fileStamp(abs);
+    const hit = this.files.get(id);
+    if (stamp !== null && hit?.stamp === stamp) return hit;
+    let raw: string;
     try {
-      return await readFile(this.absPath(id), 'utf8');
+      raw = await readFile(abs, 'utf8');
     } catch {
+      this.files.delete(id);
       return null;
     }
+    // Kept only when the file did not change while it was read (and is old enough for its stamp to be trusted).
+    if (stamp !== null && fileStamp(abs) === stamp) {
+      const entry = { stamp, raw };
+      this.files.set(id, entry);
+      return entry;
+    }
+    this.files.delete(id);
+    return { raw, stamp: null };
   }
 
   protected override async exists(id: string): Promise<boolean> {
@@ -69,28 +91,35 @@ export class MarkdownDirRepository<T extends BaseEntity> extends GitBackedReposi
   }
 
   protected async read(id: string): Promise<T | null> {
-    const raw = await this.raw(id);
-    if (raw === null) return null;
+    const f = await this.file(id);
+    if (f === null) return null;
+    if (f.entity !== undefined) return structuredClone(f.entity);
+    const raw = f.raw;
     const key = `${id}\0${createHash('sha1').update(raw).digest('base64')}`;
-    const hit = this.decoded.get(key);
-    if (hit !== undefined) return structuredClone(hit);
-    try {
-      const entity = this.codec.decode(raw, id);
-      this.decoded.set(key, entity);
-      return structuredClone(entity);
-    } catch (err) {
-      const e = err as Error & { issues?: unknown };
-      throw new InvalidFileError(`${this.pathOf(id)} is invalid: ${e.message}`, e.issues);
+    let entity = this.decoded.get(key);
+    if (entity === undefined) {
+      try {
+        entity = this.codec.decode(raw, id);
+        this.decoded.set(key, entity);
+      } catch (err) {
+        const e = err as Error & { issues?: unknown };
+        throw new InvalidFileError(`${this.pathOf(id)} is invalid: ${e.message}`, e.issues);
+      }
     }
+    if (f.stamp !== null) f.entity = entity;
+    return structuredClone(entity);
   }
 
   protected async persist(entity: T): Promise<string[]> {
     await mkdir(path.join(this.git.dir, this.dir), { recursive: true });
+    this.files.delete(entity.id);
     await writeFile(this.absPath(entity.id), this.codec.encode(entity), 'utf8');
+    this.files.delete(entity.id);
     return [this.pathOf(entity.id)];
   }
 
   protected async erase(id: string): Promise<string[]> {
+    this.files.delete(id);
     await rm(this.absPath(id));
     return [this.pathOf(id)];
   }
