@@ -321,7 +321,8 @@ export function QuestionCard({ q, canAnswer, reason = NO_ACCESS, headEnd, onAnsw
   const [showNotes, setShowNotes] = useState(false);
   const answer = useAnswerQuestion((a) => onAnswered?.(a));
   const answers = useMemo(() => buildAnswers(q.questions, state), [q.questions, state]);
-  const disabled = !canAnswer || answer.isPending;
+  // Disabled after a successful answer too: a second click would only hit question_frozen.
+  const disabled = !canAnswer || answer.isPending || answer.isSuccess;
   const single = q.questions.length === 1;
   const total = q.questions.length;
   const done = q.questions.filter((i) => itemAnswer(i, state[i.id]!) !== null).length;

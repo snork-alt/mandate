@@ -3,6 +3,8 @@
  * conversations, idempotency store and integrity state. Runtimes are opened lazily on first use and cached.
  */
 import { SqliteEventStore } from '../events/persist.js';
+/** Bump when FeedbackService.commitChanges output changes. */
+const FEEDBACK_CHANGES_VERSION = 1;
 import type { ProjectSettings } from './settings.js';
 import { mandateHome, type AppConfig, type GitBackendConfig, type ProjectConfig, type RemoteConfig } from '../config.js';
 import { catchUpAssigned } from '../flow/assign.js';
@@ -319,6 +321,15 @@ export function projectOpener(app: Pick<AppConfig, 'embedding'> & { publicUrl?: 
         eventStore = new SqliteEventStore(`${p.index.path}.activity.sqlite`);
       } catch (e) {
         o.log?.error(`project '${p.id}': activity event cache disabled: ${(e as Error).message}`);
+      }
+    }
+    if (p.index.path && p.index.path !== ':memory:') {
+      try {
+        // Request change lists per commit (immutable): a restart reuses them instead of re-reading every linked commit.
+        const changeStore = new SqliteEventStore(`${p.index.path}.feedback-changes.sqlite`, 50_000, FEEDBACK_CHANGES_VERSION);
+        storage.feedbackService.changeStore = changeStore as unknown as NonNullable<typeof storage.feedbackService.changeStore>;
+      } catch (e) {
+        o.log?.error(`project '${p.id}': request change cache disabled: ${(e as Error).message}`);
       }
     }
     const activity = new ActivityBus(git, { ...(eventStore ? { store: eventStore } : {}), ...(o.log ? { log: o.log } : {}), ...(o.activityPollMs !== undefined ? { pollMs: o.activityPollMs } : {}) });

@@ -62,7 +62,8 @@ export class DocViewService {
       const specs = raw as StoredSpec[];
       const rollups = await s.verificationService.rollups(specs);
       const blocked = await s.linkService.blockedSections(specs);
-      const derived = await deriveSpecs(specs, await s.model(), s.verificationService);
+      const model = await s.model();
+      const derived = await deriveSpecs(specs, model, s.verificationService);
       const audits = await s.auditService.lastAudits(specs.map((x) => x.id));
       const mat = await maturities(s, specs);
       extra = Object.fromEntries(specs.map((x) => [x.id, { ...derived[x.id], verification: rollups[x.id], blockedSections: blocked[x.id] ?? [], lastAudit: audits[x.id] ?? null, maturity: mat[x.id] }]));

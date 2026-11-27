@@ -505,7 +505,7 @@ export function storyOf(ctx: GraphContext, uris: string[], seq: number | null, l
     rows.push(
       ...(ctx.db
         .prepare(
-          `SELECT e.to_uri, e.props, c.sha, c.seq, c.date, c.subject, c.agent, c.author, c.branch, c.trailers FROM edges e JOIN commits c ON e.from_uri = 'mandate://commits/' || c.sha
+          `SELECT e.to_uri, e.props, c.sha, c.seq, c.date, c.subject, c.agent, c.author, c.branch, c.trailers FROM edges e JOIN commits c ON c.sha = substr(e.from_uri, 19) AND substr(e.from_uri, 1, 18) = 'mandate://commits/'
            WHERE e.kind = 'changed' AND e.to_uri IN (${chunk.map(() => '?').join(', ')}) AND ${v.sql}`,
         )
         .all(...chunk, ...v.params) as ChangedRow[]),

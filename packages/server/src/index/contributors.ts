@@ -51,7 +51,7 @@ function changedRows(ctx: GraphContext, uris: string[], seq: number | null): Row
     const chunk = uris.slice(i, i + 400);
     out.push(
       ...(ctx.db
-        .prepare(`SELECT ${COLS} FROM edges e JOIN commits c ON e.from_uri = 'mandate://commits/' || c.sha WHERE e.kind = 'changed' AND e.to_uri IN (${chunk.map(() => '?').join(', ')}) AND ${v.sql}`)
+        .prepare(`SELECT ${COLS} FROM edges e JOIN commits c ON c.sha = substr(e.from_uri, 19) AND substr(e.from_uri, 1, 18) = 'mandate://commits/' WHERE e.kind = 'changed' AND e.to_uri IN (${chunk.map(() => '?').join(', ')}) AND ${v.sql}`)
         .all(...chunk, ...v.params) as Row[]),
     );
   }

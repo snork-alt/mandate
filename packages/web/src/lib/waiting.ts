@@ -16,8 +16,9 @@ export function usePlansToApprove() {
       const r = await callTool<{ requests?: { request: string; summary: string; state: string }[] }>('flow_next', {}, signal);
       return (r.requests ?? []).filter((x) => x.state === 'plan_ready').map((x) => ({ id: x.request.split('/').pop()!, summary: x.summary }));
     },
-    refetchInterval: 15_000,
-    staleTime: 5000,
+    // flow_next {} walks every open request: on every page (sidebar count), so poll rarely; live events refresh it anyway.
+    refetchInterval: 60_000,
+    staleTime: 30_000,
   });
 }
 

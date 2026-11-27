@@ -68,12 +68,21 @@ const errorText = (e: unknown) => {
 
 /** Drop answered questions from the cached pending lists (optimistic); returns what to restore on failure. */
 function dropPending(qc: ReturnType<typeof useQueryClient>, ids: string[]) {
-  const keys = qc.getQueriesData<DecisionsList>({ queryKey: ['overview', 'decisions'] });
-  for (const [k, v] of keys) {
+  const keys: [readonly unknown[], unknown][] = qc.getQueriesData<DecisionsList>({ queryKey: ['overview', 'decisions'] });
+  for (const [k, v] of keys as [readonly unknown[], DecisionsList | undefined][]) {
     if (!v) continue;
     const items = v.items.filter((d) => !(d.kind === 'question' && ids.some((id) => refMatches(d.ref, id))));
     const n = v.items.length - items.length;
     qc.setQueryData<DecisionsList>(k, { ...v, items, total: Math.max(0, v.total - n), counts: { ...v.counts, question: Math.max(0, (v.counts.question ?? 0) - n) } });
+  }
+  // The open-question lists ("Waiting for you", request pages): drop the answered ones too, so the card goes away at once.
+  const lists = qc.getQueriesData<{ items: Question[]; total: number }>({ queryKey: ['questions'] });
+  for (const [k, v] of lists) {
+    if (!v || !Array.isArray(v.items) || k[1] === 'one' || (k[2] !== undefined && k[2] !== 'open')) continue;
+    const items = v.items.filter((q) => !ids.some((id) => refMatches(q.id, id)));
+    if (items.length === v.items.length) continue;
+    keys.push([k, v]);
+    qc.setQueryData(k, { ...v, items, total: Math.max(0, v.total - (v.items.length - items.length)) });
   }
   return keys;
 }
@@ -88,7 +97,11 @@ export function useAnswerQuestion(onDone?: (a: AnswerArgs) => void) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (a: AnswerArgs) => callTool<unknown>('question_answer', { ...a }, undefined, { retry: false }),
-    onMutate: (a) => ({ keys: dropPending(qc, [a.id]) }),
+    onMutate: async (a) => {
+      // A refetch already in flight would bring the answered card back with stale data.
+      await Promise.all([qc.cancelQueries({ queryKey: ['questions'] }), qc.cancelQueries({ queryKey: ['overview', 'decisions'] })]);
+      return { keys: dropPending(qc, [a.id]) };
+    },
     onError: (e, _a, ctx) => {
       for (const [k, v] of ctx?.keys ?? []) qc.setQueryData(k, v);
       notifications.show({ color: 'red', title: 'Answer not recorded', message: errorText(e) });

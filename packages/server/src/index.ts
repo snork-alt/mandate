@@ -1,3 +1,4 @@
+import { setToolLog } from './mcp/define.js';
 import { loadSecrets, refreshSecrets } from './secrets.js';
 import path from 'node:path';
 import { setUserDirectory, UserDirectory } from './auth/users.js';
@@ -36,8 +37,12 @@ import type { PostgresDb } from './db/postgres.js';
 const secrets = loadSecrets();
 const config = loadConfig();
 const startedAt = Date.now();
+// Dev (`npm run dev` passes --restart-signal) also logs to <home>/logs/server.log; MANDATE_LOG_FILE sets any path ('' turns it off).
+const devRun = process.argv.some((a) => a.startsWith('--restart-signal='));
+const logFile = process.env.MANDATE_LOG_FILE ?? (devRun ? path.join(config.home, 'logs', 'server.log') : '');
 const app = buildApp({
   logger: true,
+  ...(logFile ? { logFile } : {}),
   health: async () => {
     const def = config.projects.find((p) => p.id === config.defaultProject);
     // startedAt: the UI waits for the restarted server (a new public URL / bind address) by polling this.
@@ -45,6 +50,7 @@ const app = buildApp({
   },
 });
 for (const w of config.warnings) app.log.warn(w);
+setToolLog((entry) => app.log.info(entry, entry.error ? 'tool failed' : 'slow tool'));
 // Server state (sessions, tokens, OAuth, idempotency): SQLite ~/.mandate/state.sqlite (default) or Postgres.
 const serverState = await openConfiguredState(config.database, config.home);
 // The database in use (Settings → Database switches it live: applyDatabase).

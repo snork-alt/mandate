@@ -484,11 +484,40 @@ async function claimNews(ctx: ToolContext): Promise<void> {
 }
 
 /** Validate and run one tool call (agent clients: with their news). Never throws. */
+/** Slow / failed tool calls go to the server log (wired by index.ts); arguments are never logged. */
+let toolLog: ((entry: Record<string, unknown>) => void) | undefined;
+export function setToolLog(fn: typeof toolLog): void {
+  toolLog = fn;
+}
+const SLOW_TOOL_MS = 300;
+
 export async function callTool(def: AnyToolDef, rawArgs: unknown, ctx: ToolContext): Promise<CallToolResult> {
+  if (!toolLog) return callToolInner(def, rawArgs, ctx);
+  const t0 = performance.now();
+  let res: CallToolResult | undefined;
+  try {
+    res = await callToolInner(def, rawArgs, ctx);
+    return res;
+  } finally {
+    const ms = Math.round(performance.now() - t0);
+    const failed = !res || !!res.isError;
+    if (failed || ms >= SLOW_TOOL_MS) {
+      const of = rawArgs && typeof rawArgs === 'object' && typeof (rawArgs as { of?: unknown }).of === 'string' ? (rawArgs as { of: string }).of : undefined;
+      const sc = res?.structuredContent as { error?: { code?: unknown } } | undefined;
+      try {
+        toolLog({ tool: def.name, ...(of ? { of } : {}), project: ctx.project?.id, caller: ctx.principal?.kind, ms, ...(failed ? { error: typeof sc?.error?.code === 'string' ? sc.error.code : res ? 'error' : 'threw' } : {}) });
+      } catch {
+        // logging never breaks a call
+      }
+    }
+  }
+}
+
+async function callToolInner(def: AnyToolDef, rawArgs: unknown, ctx: ToolContext): Promise<CallToolResult> {
   // A merged tool runs the per-type tool its ref / `of` selects, exactly as a direct call of that tool.
   if (def.route) {
     const r = def.route(rawArgs);
-    return 'error' in r ? errorResult(r.error) : callTool(r.def, r.args, ctx);
+    return 'error' in r ? errorResult(r.error) : callToolInner(r.def, r.args, ctx);
   }
   await flowNews(def, ctx);
   await claimNews(ctx);

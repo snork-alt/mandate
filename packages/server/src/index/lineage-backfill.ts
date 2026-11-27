@@ -235,7 +235,7 @@ export function proposeAnnotations(db: DB, data: { feedback: StoredFeedback[]; w
     const hasCause = db.prepare("SELECT 1 FROM edges WHERE from_uri = ? AND kind IN ('caused_by', 'acts_on') LIMIT 1").get(uri);
     if (hasCause) continue;
     const createdCommit = db
-      .prepare("SELECT c.sha, c.subject, c.date FROM edges e JOIN commits c ON e.from_uri = 'mandate://commits/' || c.sha WHERE e.kind = 'changed' AND e.to_uri = ? AND e.props LIKE '%\"action\":\"created\"%' ORDER BY c.seq LIMIT 1")
+      .prepare("SELECT c.sha, c.subject, c.date FROM edges e JOIN commits c ON c.sha = substr(e.from_uri, 19) AND substr(e.from_uri, 1, 18) = 'mandate://commits/' WHERE e.kind = 'changed' AND e.to_uri = ? AND e.props LIKE '%\"action\":\"created\"%' ORDER BY c.seq LIMIT 1")
       .get(uri) as { sha: string; subject: string; date: string } | undefined;
     if (!createdCommit || data.annotated?.has(createdCommit.sha)) continue;
     const created = ms(w.createdAt);

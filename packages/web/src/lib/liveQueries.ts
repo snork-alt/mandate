@@ -4,7 +4,11 @@ import { parseRef } from '@mandate/shared/refs';
 import { onNotification, onConnectionChange } from '../mcp/client';
 import { ACTIVITY_METHOD, toActivityEvent, type ActivityEvent } from '../components/activity/types';
 
-const DEBOUNCE_MS = 150;
+/**
+ * Agents commit in bursts: coalesce their events so a burst refetches each affected query once. Kept well above the
+ * typical commit interval of a busy project, since a refetch of a list can cost the server seconds.
+ */
+const DEBOUNCE_MS = 2_000;
 /** Cache keys that are not scoped to a document (git state, architecture view, the Overview aggregate; section types never change). */
 const GLOBAL_KEYS = new Set(['git', 'git-log', 'architecture', 'overview']);
 
@@ -30,7 +34,9 @@ export function matchesEvents(key: QueryKey, events: Pick<ActivityEvent, 'type' 
 }
 
 export function invalidateForEvents(qc: QueryClient, events: Pick<ActivityEvent, 'type' | 'refs'>[]): void {
-  void qc.invalidateQueries({ predicate: (q) => matchesEvents(q.queryKey, events) });
+  // cancelRefetch: false: a query already fetching is left to finish (its result is marked stale and refetched once),
+  // instead of being abandoned and restarted: the server keeps computing an abandoned call, so restarts piled up.
+  void qc.invalidateQueries({ predicate: (q) => matchesEvents(q.queryKey, events) }, { cancelRefetch: false });
 }
 
 /** Subscribe (via the shared MCP client) to activity notifications and refetch the affected queries, debounced. */

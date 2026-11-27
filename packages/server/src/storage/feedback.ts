@@ -81,6 +81,10 @@ export class FeedbackService {
   private cache?: { head: string | null; map: Map<string, Derived> };
   /** Changes of one commit (immutable per sha), so a new HEAD does not re-read and re-parse every request's history. */
   private changesBySha = new Map<string, FeedbackChange[]>();
+  /** Persistent per-sha copy of `changesBySha` (survives restarts; wired by the project opener). */
+  changeStore?: { get(sha: string): unknown[] | undefined; set(sha: string, v: unknown[]): void };
+  /** Request ids named by each commit's trailers (immutable per sha). */
+  private trailerIdsBySha = new Map<string, string[]>();
   /** The closing commit of a closed item, once found (it never changes). */
   private closingById = new Map<string, { commit: string; date: string; line: string }>();
   private authors?: { head: string | null; map: Map<string, string | null> };
@@ -119,6 +123,28 @@ export class FeedbackService {
     } catch {
       return /^title:\s*(.+)$/m.exec(text)?.[1]?.trim() ?? null;
     }
+  }
+
+  /** `commitChanges`, cached in memory and in `changeStore` (a commit's changes never change). */
+  private async changesOf(commit: string, subject: string, date: string): Promise<FeedbackChange[]> {
+    let changes = this.changesBySha.get(commit);
+    if (changes) return changes;
+    try {
+      changes = this.changeStore?.get(commit) as FeedbackChange[] | undefined;
+    } catch {
+      changes = undefined;
+    }
+    if (!changes) {
+      changes = await this.commitChanges(commit, subject, date);
+      try {
+        this.changeStore?.set(commit, changes);
+      } catch {
+        // cache only
+      }
+    }
+    if (this.changesBySha.size > 20_000) this.changesBySha.delete(this.changesBySha.keys().next().value!);
+    this.changesBySha.set(commit, changes);
+    return changes;
   }
 
   /** Documents changed by one commit, with section-level actions for modified ones. */
@@ -208,6 +234,22 @@ export class FeedbackService {
     if (this.cache?.head === head) return this.cache.map;
     const log = (await this.git.log(10_000)).reverse(); // oldest first
     const headText = head ? await this.git.readFileAt(head, FEEDBACK_FILE).catch(() => null) : null;
+    // Each commit's trailers are parsed once (cached per sha); each item then visits only its own commits.
+    const commitsOf = new Map<string, number[]>();
+    for (let i = 0; i < log.length; i++) {
+      const c = log[i]!;
+      let ids = this.trailerIdsBySha.get(c.id);
+      if (!ids) {
+        ids = feedbackTrailerIds(c.message);
+        if (this.trailerIdsBySha.size > 50_000) this.trailerIdsBySha.delete(this.trailerIdsBySha.keys().next().value!);
+        this.trailerIdsBySha.set(c.id, ids);
+      }
+      for (const id of new Set(ids)) {
+        const list = commitsOf.get(id) ?? [];
+        list.push(i);
+        commitsOf.set(id, list);
+      }
+    }
     const map = new Map<string, Derived>();
     for (const item of items) {
       const d: Derived = { changes: [], warnings: [] };
@@ -223,21 +265,14 @@ export class FeedbackService {
       }
       const closingIndex = closed ? log.findIndex((c) => c.id === closed.commit) : -1;
       let ignored = 0;
-      for (let i = 0; i < log.length; i++) {
+      for (const i of commitsOf.get(item.id) ?? []) {
         const c = log[i]!;
-        if (!feedbackTrailerIds(c.message).includes(item.id)) continue;
         if (closingIndex >= 0 && i > closingIndex) {
           ignored++;
           continue;
         }
         const subject = c.message.split('\n')[0] ?? '';
-        let changes = this.changesBySha.get(c.id);
-        if (!changes) {
-          changes = await this.commitChanges(c.id, subject, c.date);
-          if (this.changesBySha.size > 20_000) this.changesBySha.delete(this.changesBySha.keys().next().value!);
-          this.changesBySha.set(c.id, changes);
-        }
-        d.changes.push(...changes.map((x) => ({ ...x, sections: [...x.sections] })));
+        d.changes.push(...(await this.changesOf(c.id, subject, c.date)).map((x) => ({ ...x, sections: [...x.sections] })));
       }
       if (ignored) d.warnings.push(`${ignored} commit(s) reference this item after it was closed and are ignored.`);
       if (item.resolution === 'applied' && !d.changes.length) {

@@ -380,7 +380,7 @@ export async function graphHistory(ctx: GraphContext, input: GraphHistoryInput):
     c.push(`EXISTS (SELECT 1 FROM json_each(e.props, '$.changeKinds') WHERE value IN (${inp.kinds.map(() => '?').join(', ')}))`);
     p.push(...inp.kinds);
   }
-  const sql = `FROM edges e JOIN commits c ON e.from_uri = 'mandate://commits/' || c.sha WHERE ${c.join(' AND ')}`;
+  const sql = `FROM edges e JOIN commits c ON c.sha = substr(e.from_uri, 19) AND substr(e.from_uri, 1, 18) = 'mandate://commits/' WHERE ${c.join(' AND ')}`;
   const total = (db.prepare(`SELECT COUNT(*) AS n ${sql}`).get(...p) as { n: number }).n;
   const offset = decodeCursor(inp.cursor);
   const rows = db
@@ -454,7 +454,7 @@ export async function graphChanges(ctx: GraphContext, input: GraphChangesInput):
       `WITH RECURSIVE
          a_to(sha) AS (SELECT ? UNION SELECT p.parent FROM commit_parents p JOIN a_to ON p.sha = a_to.sha),
          a_from(sha) AS (SELECT ? UNION SELECT p.parent FROM commit_parents p JOIN a_from ON p.sha = a_from.sha)
-       SELECT e.to_uri, e.props, c.sha FROM edges e JOIN commits c ON e.from_uri = 'mandate://commits/' || c.sha
+       SELECT e.to_uri, e.props, c.sha FROM edges e JOIN commits c ON c.sha = substr(e.from_uri, 19) AND substr(e.from_uri, 1, 18) = 'mandate://commits/'
         WHERE e.kind = 'changed' AND c.sha IN (SELECT sha FROM a_to EXCEPT SELECT sha FROM a_from)
           AND json_extract(e.props, '$.merge') IS NOT 1
           ${wt ? `AND ${wt.sql}` : ''} ORDER BY abs(c.seq)`,
@@ -517,7 +517,7 @@ export async function graphEvolution(ctx: GraphContext, input: GraphEvolutionInp
   const versions = (
     db
       .prepare(
-        `SELECT DISTINCT c.seq, c.sha, c.date, c.subject FROM edges e JOIN commits c ON e.from_uri = 'mandate://commits/' || c.sha
+        `SELECT DISTINCT c.seq, c.sha, c.date, c.subject FROM edges e JOIN commits c ON c.sha = substr(e.from_uri, 19) AND substr(e.from_uri, 1, 18) = 'mandate://commits/'
           WHERE e.kind = 'changed' AND e.to_uri = ? AND json_extract(e.props, '$.merge') IS NOT 1 ORDER BY abs(c.seq)`,
       )
       .all(uri) as { seq: number; sha: string; date: string; subject: string }[]

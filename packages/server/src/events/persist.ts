@@ -21,7 +21,7 @@ export class SqliteEventStore implements EventStore {
   private readonly sel: Database.Statement;
   private readonly ins: Database.Statement;
 
-  constructor(file: string, private readonly maxRows = 20_000) {
+  constructor(file: string, private readonly maxRows = 20_000, private readonly version = DERIVE_VERSION) {
     if (file !== ':memory:') mkdirSync(path.dirname(file), { recursive: true });
     this.db = new Database(file);
     this.db.pragma('journal_mode = WAL');
@@ -33,7 +33,7 @@ export class SqliteEventStore implements EventStore {
   }
 
   get(sha: string): ActivityEvent[] | undefined {
-    const r = this.sel.get(sha, DERIVE_VERSION) as { events: string } | undefined;
+    const r = this.sel.get(sha, this.version) as { events: string } | undefined;
     if (!r) return undefined;
     try {
       return JSON.parse(r.events) as ActivityEvent[];
@@ -43,7 +43,7 @@ export class SqliteEventStore implements EventStore {
   }
 
   set(sha: string, events: ActivityEvent[]): void {
-    this.ins.run(sha, DERIVE_VERSION, JSON.stringify(events));
+    this.ins.run(sha, this.version, JSON.stringify(events));
   }
 
   close(): void {

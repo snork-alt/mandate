@@ -23,7 +23,7 @@ const OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
  */
 export class CatFile {
   private proc?: ChildProcessWithoutNullStreams;
-  private queue: Pending[] = [];
+  private queue = new Fifo<Pending>();
   private chunks: Buffer[] = [];
   private len = 0;
   private stderr = '';
@@ -107,11 +107,15 @@ export class CatFile {
   }
 
   private arm(): void {
+    if (this.watchdog && this.queue.length) {
+      this.watchdog.refresh(); // progress: restart the same timer (no new timer per object)
+      return;
+    }
     if (this.watchdog) clearTimeout(this.watchdog);
     this.watchdog = undefined;
     if (!this.queue.length) return;
     this.watchdog = setTimeout(() => {
-      const oid = this.queue[0]?.oid;
+      const oid = this.queue.peek()?.oid;
       this.fail(new GitCliError(`git cat-file made no progress for ${this.timeoutMs} ms (reading ${oid})`, 'git cat-file --batch', null, ''));
     }, this.timeoutMs);
   }
@@ -131,7 +135,7 @@ export class CatFile {
     this.chunks.push(chunk);
     this.len += chunk.length;
     for (;;) {
-      const p = this.queue[0];
+      const p = this.queue.peek();
       if (!p) {
         if (this.len) this.fail(new Error('git cat-file: unexpected output'));
         return;
@@ -170,11 +174,52 @@ export class CatFile {
   }
 
   private fail(err: Error): void {
-    const q = this.queue.splice(0);
+    const q = this.queue.drain();
     const proc = this.proc;
     this.proc = undefined;
     if (proc) proc.kill('SIGKILL');
     this.arm();
     for (const p of q) p.reject(err);
+  }
+}
+
+/**
+ * FIFO with O(1) shift: a full-history walk queues tens of thousands of reads at once, and Array#shift on that
+ * (once per object read) made the reader quadratic.
+ */
+class Fifo<T> {
+  private items: (T | undefined)[] = [];
+  private head = 0;
+
+  get length(): number {
+    return this.items.length - this.head;
+  }
+
+  push(item: T): void {
+    this.items.push(item);
+  }
+
+  peek(): T | undefined {
+    return this.head < this.items.length ? this.items[this.head] : undefined;
+  }
+
+  shift(): T | undefined {
+    if (this.head >= this.items.length) return undefined;
+    const item = this.items[this.head];
+    this.items[this.head++] = undefined;
+    // Compact once the consumed prefix dominates, so memory stays bounded.
+    if (this.head > 1024 && this.head * 2 > this.items.length) {
+      this.items = this.items.slice(this.head);
+      this.head = 0;
+    }
+    return item;
+  }
+
+  /** Remove and return everything pending. */
+  drain(): T[] {
+    const rest = this.items.slice(this.head) as T[];
+    this.items = [];
+    this.head = 0;
+    return rest;
   }
 }
